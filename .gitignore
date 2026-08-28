@@ -19,3 +19,6 @@ out
 build
 dist
 .netlify
+# test artifacts
+.test-build/
+.test-output/

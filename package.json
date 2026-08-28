@@ -6,12 +6,15 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "typecheck": "tsc --noEmit",
+    "test": "esbuild tests/*.test.ts --bundle --format=esm --platform=node --outdir=.test-build --out-extension:.js=.mjs --log-level=warning && node --test '.test-build/*.test.mjs'",
+    "test:e2e": "node tests/rendering.e2e.mjs"
   },
   "keywords": [],
   "author": "",
   "license": "ISC",
   "devDependencies": {
+    "playwright": "^1.62.1",
     "typescript": "^5.8.3",
     "vite": "^6.4.1"
   }

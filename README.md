@@ -51,6 +51,7 @@ check .cursor/scratchpad.md for full planning and requirements doc, including fu
 *   **Randomized Starts:** Players begin each round at random positions.
 *   **Responsive:** Uses the full browser window.
 *   **Leaderboard:** Displays player names and scores persistently.
+*   **Debug Overlay:** Press `F2` at any time to show the collision boundary, every trail hitbox, live player state and the last few deaths. Also turns on verbose console logging.
 
 ## todo
 
@@ -82,4 +83,27 @@ check .cursor/scratchpad.md for full planning and requirements doc, including fu
     npm run dev
     ```
 4.  Open your browser to the local address provided by Vite (usually `http://localhost:5173`).
+
+### tests
+
+```bash
+npm run typecheck   # tsc --noEmit
+npm test            # collision / movement logic (node:test)
+npm run test:e2e    # drives the real game in headless Chromium at several
+                    # device pixel ratios and reads the canvas back, checking
+                    # that what is drawn matches what the collision code uses
+```
+
+`npm run test:e2e` needs a browser once: `npx playwright install chromium`. It writes
+screenshots to `.test-output/`.
+
+### a note on coordinates
+
+Gameplay runs in **CSS pixels**. The canvas backing store is `devicePixelRatio`
+times larger, and `drawRunningGameScreen()` scales the context by `dpi` before
+drawing the world, so game coordinates map 1:1 onto the visible arena. UI drawn
+outside that scaled block (menus, leaderboard, overlays) multiplies by `dpi`
+by hand. Anything that needs the playable area must call `getArena()` - mixing
+the two spaces is what put an invisible wall halfway across the screen on
+Retina displays.
 

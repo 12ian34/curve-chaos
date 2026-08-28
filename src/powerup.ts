@@ -1,5 +1,3 @@
-import { Player } from './player';
-
 // Define the types of powerups available
 export type PowerupType =
     | 'SPEED_BOOST'       // Increase own speed

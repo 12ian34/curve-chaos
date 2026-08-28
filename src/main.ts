@@ -1,4 +1,5 @@
-import { createPlayer, updatePlayer, drawPlayer, Player, drawTrail, checkCollisions, getPlayerControls, setPlayerControl, setAllPlayerControls, NAME_LISTS } from './player';
+import { createPlayer, updatePlayer, drawPlayer, Player, drawTrail, checkCollisions, getPlayerControls, setPlayerControl, setAllPlayerControls, NAME_LISTS, getTrailRadius, setVerboseLogging } from './player';
+import type { CollisionInfo } from './player';
 import { Powerup, PowerupType, drawPowerup, POWERUP_CONSTANTS } from './powerup'; // Import powerup stuff
 import { loadSettings, saveSettings } from './settings'; // Import settings functions
 
@@ -31,8 +32,50 @@ if (!ctx) {
     throw new Error('2D context not available'); // Stop execution if context fails
 }
 
-// --- Define Device Pixel Ratio --- 
-const dpi = window.devicePixelRatio || 1;
+// --- Define Device Pixel Ratio ---
+// NOTE: this is refreshed on every resize. It used to be a const captured at
+// load time, which silently went stale when the window moved between a Retina
+// and a non-Retina display.
+let dpi = window.devicePixelRatio || 1;
+
+// --- Playable Area (single source of truth) ---
+// All gameplay - positions, speeds, collisions - happens in CSS pixels. The
+// canvas backing store is `dpi` times bigger, and every draw call scales up to
+// it. Anything that computes the arena must go through getArena() so that the
+// border you can see is exactly the wall you crash into.
+const LEADERBOARD_WIDTH = 250;
+const LAYOUT_PADDING = 15;
+const MIN_ARENA_SIZE = 100;
+
+interface Arena { width: number; height: number }
+
+function getArena(canvasEl: HTMLCanvasElement): Arena {
+    return {
+        width: Math.max(MIN_ARENA_SIZE, canvasEl.clientWidth - LEADERBOARD_WIDTH - (2 * LAYOUT_PADDING)),
+        height: Math.max(MIN_ARENA_SIZE, canvasEl.clientHeight),
+    };
+}
+
+// --- Debug Tooling ---
+// F2 toggles a collision overlay (arena bounds + hitboxes) and verbose logging.
+let debugOverlay = false;
+interface DeathRecord {
+    playerId: number;
+    name: string;
+    cause: string;
+    x: number;
+    y: number;
+    edge?: string;
+    otherPlayerId?: number;
+    distance?: number;
+    threshold?: number;
+    arena: Arena;
+    dpi: number;
+    speed: number;
+    effects: string[];
+    at: number;
+}
+const deathLog: DeathRecord[] = [];
 
 console.log('Canvas context acquired. Initializing game...');
 
@@ -102,19 +145,40 @@ let playerCountButtons: PlayerCountButton[] = []; // Store player count buttons
 // --- Canvas Resizing --- 
 function resizeCanvas() {
     if (!canvas || !ctx) return;
-    console.log('Resizing canvas...');
-    // --- Keep high-resolution backing store --- 
-    canvas.width = window.innerWidth * window.devicePixelRatio;
-    canvas.height = window.innerHeight * window.devicePixelRatio;
+    // --- Refresh the pixel ratio (it changes when moving between displays) ---
+    dpi = window.devicePixelRatio || 1;
+    console.log(`Resizing canvas to ${window.innerWidth}x${window.innerHeight} CSS px (dpr ${dpi})`);
+    // --- Keep high-resolution backing store ---
+    canvas.width = window.innerWidth * dpi;
+    canvas.height = window.innerHeight * dpi;
     // --- Set CSS display size --- 
     canvas.style.width = `${window.innerWidth}px`;
     canvas.style.height = `${window.innerHeight}px`;
     // --- REMOVE the context scaling --- 
     // ctx.scale(window.devicePixelRatio, window.devicePixelRatio);
     // Reset buttons so they are recalculated with new dimensions
-    modeButtons = []; 
+    modeButtons = [];
     keyBindButtons = [];
     playerCountButtons = [];
+
+    // A resize moves the walls. Anyone left outside would be killed by a wall
+    // that wasn't there a frame ago, so pull them back in instead.
+    if (gameState === 'Running') {
+        const arena = getArena(canvas);
+        for (const player of players) {
+            if (!player.isAlive) continue;
+            const clampedX = Math.min(Math.max(player.x, player.radius + 1), arena.width - player.radius - 1);
+            const clampedY = Math.min(Math.max(player.y, player.radius + 1), arena.height - player.radius - 1);
+            if (clampedX !== player.x || clampedY !== player.y) {
+                console.log(`Resize moved Player ${player.id} back inside the arena: (${player.x.toFixed(0)}, ${player.y.toFixed(0)}) -> (${clampedX.toFixed(0)}, ${clampedY.toFixed(0)})`);
+                player.x = clampedX;
+                player.y = clampedY;
+                player.path.push(null); // Don't draw a line across the arena
+                player.path.push({ x: clampedX, y: clampedY, r: getTrailRadius(player) });
+            }
+        }
+    }
+
     // Redraw the current state immediately after resize
     drawGameState(ctx, players);
 }
@@ -144,22 +208,19 @@ function initializeGame(gameCanvas: HTMLCanvasElement, playerCount: number, prev
     console.log(`Initializing game objects for ${playerCount} players...`);
     console.log('Using previous scores:', previousScores);
 
-    // --- Use client dimensions for layout/spawn calculations --- 
-    const w = gameCanvas.clientWidth; // Use clientWidth
-    const h = gameCanvas.clientHeight; // Use clientHeight
+    // --- Use client dimensions for layout/spawn calculations ---
+    const arena = getArena(gameCanvas);
+    const playableWidth = arena.width;
+    const h = arena.height;
     const playerColors = ['#ff4d4d', '#4dff4d', '#ff4dff', '#4dffff']; // Use the updated colors
 
-    // Calculate playable width considering leaderboard
-    const leaderboardWidth = 250; 
-    const padding = 15; 
-    const playableWidth = w - leaderboardWidth - (2 * padding); // Based on clientWidth
-    console.log(`Client Width: ${w}, Leaderboard: ${leaderboardWidth}, Padding: ${padding}, Playable Width: ${playableWidth}`);
+    console.log(`Arena: ${playableWidth.toFixed(0)}x${h.toFixed(0)} CSS px (dpr ${dpi})`);
 
     const newPlayers: Player[] = [];
 
     // --- Calculate Safe Zone --- (Using playableWidth based on clientWidth)
     let minX = SAFE_ZONE_BUFFER;
-    let maxX = playableWidth - SAFE_ZONE_BUFFER; 
+    let maxX = playableWidth - SAFE_ZONE_BUFFER;
     let minY = SAFE_ZONE_BUFFER;
     let maxY = h - SAFE_ZONE_BUFFER; // Based on clientHeight
 
@@ -178,14 +239,49 @@ function initializeGame(gameCanvas: HTMLCanvasElement, playerCount: number, prev
     // Define the order of nationalities for players 1-4
     const nationalities = ['English', 'Norwegian', 'Swedish', 'German'] as (keyof typeof NAME_LISTS)[];
 
+    // Players must not spawn on top of each other - two heads within a turn
+    // circle of one another can be an unavoidable head-on crash a second into
+    // the round. Try to keep them a couple of turn diameters apart.
+    const desiredSeparation = Math.min(
+        4 * MIN_TURN_RADIUS,
+        // ...but never ask for more room than the spawn box can provide.
+        Math.max(maxX - minX, maxY - minY) * 0.5
+    );
+    const takenSpawns: { x: number; y: number }[] = [];
+
+    function pickSpawn(): { x: number; y: number } {
+        let best = { x: 0, y: 0 };
+        let bestDistance = -1;
+        // Rejection sampling with a bounded number of tries, keeping the most
+        // isolated candidate so this can never fail or hang.
+        for (let attempt = 0; attempt < 60; attempt++) {
+            const candidate = {
+                x: Math.random() * (maxX - minX) + minX,
+                y: Math.random() * (maxY - minY) + minY,
+            };
+            let nearest = Infinity;
+            for (const taken of takenSpawns) {
+                nearest = Math.min(nearest, Math.hypot(candidate.x - taken.x, candidate.y - taken.y));
+            }
+            if (nearest > bestDistance) {
+                bestDistance = nearest;
+                best = candidate;
+            }
+            if (nearest >= desiredSeparation) break;
+        }
+        takenSpawns.push(best);
+        return best;
+    }
+
     // Create the selected number of players with random starting positions and names
     for (let i = 0; i < playerCount; i++) {
         const color = playerColors[i % playerColors.length]; // Cycle through colors
         if (!color) continue; // Should not happen with playerCount <= 4
 
         // Generate random positions within the safe zone
-        const randomX = Math.random() * (maxX - minX) + minX;
-        const randomY = Math.random() * (maxY - minY) + minY;
+        const spawn = pickSpawn();
+        const randomX = spawn.x;
+        const randomY = spawn.y;
         const randomAngle = Math.random() * 2 * Math.PI; // Random angle (0 to 2*PI)
 
         // --- Assign Name ---
@@ -265,6 +361,16 @@ const keyStates: { [key: string]: boolean } = {};
 
 function handleKeyDown(event: KeyboardEvent) {
     const key = event.key.toLowerCase();
+
+    // --- Debug Overlay Toggle (F2) ---
+    if (key === 'f2') {
+        debugOverlay = !debugOverlay;
+        setVerboseLogging(debugOverlay);
+        console.log(`Debug overlay ${debugOverlay ? 'ON' : 'OFF'} (dpr ${dpi}, arena`, canvas ? getArena(canvas) : null, ')');
+        if (ctx && gameState !== 'Running') drawGameState(ctx, players);
+        event.preventDefault();
+        return;
+    }
 
     // --- Handle Key Binding --- 
     if (waitingForKeyBinding && gameState === 'WaitingToStart') {
@@ -542,17 +648,12 @@ window.addEventListener('resize', resizeCanvas); // Add resize listener
 
 // --- Powerup Spawning ---
 function spawnPowerup(context: CanvasRenderingContext2D): void {
-    // --- Use client dimensions for spawn area calculation ---
-    const canvasWidth = context.canvas.clientWidth; // Use clientWidth
-    const canvasHeight = context.canvas.clientHeight; // Use clientHeight
-    const leaderboardWidth = 250; 
-    const padding = 15; 
-    const playableWidth = canvasWidth - leaderboardWidth - (2 * padding); // Based on clientWidth
+    // --- Spawn inside the same arena the players are confined to ---
+    const arena = getArena(context.canvas);
     const margin = POWERUP_RADIUS * 2; // Keep away from edges
 
-    // TODO: Add check to prevent spawning on trails
-    const spawnX = Math.random() * (playableWidth - margin * 2) + margin; // Use playableWidth
-    const spawnY = Math.random() * (canvasHeight - margin * 2) + margin; // Use clientHeight
+    const spawnX = Math.random() * (arena.width - margin * 2) + margin;
+    const spawnY = Math.random() * (arena.height - margin * 2) + margin;
 
     // Select a random powerup type
     const powerupTypes: PowerupType[] = [
@@ -582,6 +683,60 @@ function spawnPowerup(context: CanvasRenderingContext2D): void {
 
     activePowerups.push(newPowerup);
     console.log(`Spawned powerup: ${newPowerup.type} at (${spawnX.toFixed(0)}, ${spawnY.toFixed(0)})`);
+}
+
+// --- Teleport Helpers ---
+const TELEPORT_GRACE_MS = 500; // Short invincibility after a teleport
+
+/**
+ * Find somewhere inside the arena to drop a player that isn't on top of a
+ * trail. Previously RANDOM_TELEPORT picked a purely random point, which could
+ * (and did) land the player inside somebody's trail for an instant death that
+ * looked completely unexplained.
+ */
+function findSafeSpot(allPlayers: Player[], teleportingPlayer: Player): { x: number; y: number } {
+    const arena = getArena(ctx!.canvas);
+    const minX = Math.min(SAFE_ZONE_BUFFER, arena.width / 2);
+    const maxX = Math.max(arena.width - SAFE_ZONE_BUFFER, arena.width / 2);
+    const minY = Math.min(SAFE_ZONE_BUFFER, arena.height / 2);
+    const maxY = Math.max(arena.height - SAFE_ZONE_BUFFER, arena.height / 2);
+
+    // Clearance we'd be happy with: enough room to complete a turn.
+    const goodClearance = MIN_TURN_RADIUS;
+    // Only every Nth trail point is sampled - trails are dense enough that this
+    // is plenty accurate and keeps the search cheap.
+    const stride = 3;
+
+    let best = { x: (minX + maxX) / 2, y: (minY + maxY) / 2 };
+    let bestClearance = -1;
+
+    for (let attempt = 0; attempt < 40; attempt++) {
+        const candidate = {
+            x: Math.random() * (maxX - minX) + minX,
+            y: Math.random() * (maxY - minY) + minY,
+        };
+
+        let clearance = Infinity;
+        for (const other of allPlayers) {
+            for (let i = 0; i < other.path.length; i += stride) {
+                const point = other.path[i];
+                if (!point) continue;
+                clearance = Math.min(clearance, Math.hypot(candidate.x - point.x, candidate.y - point.y) - point.r);
+            }
+            // Don't land on another player's head either.
+            if (other.id !== teleportingPlayer.id && other.isAlive) {
+                clearance = Math.min(clearance, Math.hypot(candidate.x - other.x, candidate.y - other.y) - other.radius);
+            }
+        }
+
+        if (clearance > bestClearance) {
+            bestClearance = clearance;
+            best = candidate;
+        }
+        if (clearance >= goodClearance) break;
+    }
+
+    return best;
 }
 
 // --- Function to Apply Powerup Effects ---
@@ -637,44 +792,32 @@ function applyPowerupEffect(player: Player, powerup: Powerup, allPlayers: Player
             player.activeEffects[effectType] = now + duration;
             break;
 
-        case 'CLEAR_OWN_TRAIL':
+        case 'CLEAR_OWN_TRAIL': {
             // Instantaneous: Clear the player's path array
             console.log(` -> Clearing trail for Player ${player.id}. Old length: ${player.path.length}`);
-            player.path = [player.path[player.path.length - 1] || { x: player.x, y: player.y }]; // Keep only the last point (or current pos if path is empty)
+            const lastPoint = player.path[player.path.length - 1];
+            player.path = [lastPoint ?? { x: player.x, y: player.y, r: getTrailRadius(player) }]; // Keep only the last point (or current pos if path is empty)
             console.log(` -> New trail length: ${player.path.length}`);
             break;
+        }
 
-        case 'RANDOM_TELEPORT':
+        case 'RANDOM_TELEPORT': {
             // Instantaneous: Move player to a new random safe spot
-            console.log(` -> Teleporting Player ${player.id}`);
-            // --- Use client dimensions for teleport calculation ---
-            const canvasWidth = ctx?.canvas.clientWidth ?? 800; // Use clientWidth (fallback needed?)
-            const canvasHeight = ctx?.canvas.clientHeight ?? 600; // Use clientHeight
-            const leaderboardWidth = 250; 
-            const padding = 15; 
-            const playableWidth = canvasWidth - leaderboardWidth - (2 * padding); // Based on clientWidth
-            
-            let minX = SAFE_ZONE_BUFFER;
-            let maxX = playableWidth - SAFE_ZONE_BUFFER;
-            let minY = SAFE_ZONE_BUFFER;
-            let maxY = canvasHeight - SAFE_ZONE_BUFFER;
-
-            // Clamp if necessary (same logic as initializeGame)
-            if (minX >= maxX || minY >= maxY) {
-                minX = Math.min(minX, playableWidth / 2);
-                maxX = Math.max(maxX, playableWidth / 2);
-                minY = Math.min(minY, canvasHeight / 2);
-                maxY = Math.max(maxY, canvasHeight / 2);
-            }
-
-            const newX = Math.random() * (maxX - minX) + minX;
-            const newY = Math.random() * (maxY - minY) + minY;
-            console.log(`    -> Teleported from (${player.x.toFixed(1)}, ${player.y.toFixed(1)}) to (${newX.toFixed(1)}, ${newY.toFixed(1)})`);
-            player.x = newX;
-            player.y = newY;
-            // Optionally, reset the last path point to the new location to avoid a long line
-            player.path[player.path.length - 1] = { x: newX, y: newY };
+            const destination = findSafeSpot(allPlayers, player);
+            console.log(` -> Teleported Player ${player.id} from (${player.x.toFixed(1)}, ${player.y.toFixed(1)}) to (${destination.x.toFixed(1)}, ${destination.y.toFixed(1)})`);
+            player.x = destination.x;
+            player.y = destination.y;
+            // Break the trail so no line is drawn across the arena, and start a
+            // fresh one at the destination.
+            player.path.push(null);
+            player.path.push({ x: player.x, y: player.y, r: getTrailRadius(player) });
+            // A brief grace period, in case the destination is still tight.
+            player.activeEffects.INVINCIBLE = Math.max(
+                player.activeEffects.INVINCIBLE ?? 0,
+                now + TELEPORT_GRACE_MS
+            );
             break;
+        }
         
         // Add cases for other powerups here if needed
     }
@@ -683,31 +826,192 @@ function applyPowerupEffect(player: Player, powerup: Powerup, allPlayers: Player
 }
 
 // --- Game Loop ---
+// The simulation runs on a fixed 60Hz step, decoupled from the display refresh
+// rate. Previously one animation frame == one game step, so the game ran at
+// double speed on a 120Hz screen and kept changing pace on a variable-refresh
+// (ProMotion) display.
+const FIXED_STEP_MS = 1000 / 60;
+const MAX_STEPS_PER_FRAME = 5; // Don't try to catch up more than ~83ms at once
+let simulationAccumulator = 0;
+let lastFrameTimestamp: number | null = null;
+
+function recordDeath(player: Player, collision: CollisionInfo, arena: Arena): void {
+    const record: DeathRecord = {
+        playerId: player.id,
+        name: player.name,
+        cause: collision.cause,
+        x: Math.round(collision.x * 10) / 10,
+        y: Math.round(collision.y * 10) / 10,
+        arena,
+        dpi,
+        speed: player.speed,
+        effects: Object.keys(player.activeEffects),
+        at: Math.round(performance.now()),
+    };
+    if (collision.edge) record.edge = collision.edge;
+    if (collision.otherPlayerId !== undefined) record.otherPlayerId = collision.otherPlayerId;
+    if (collision.distance !== undefined) record.distance = Math.round(collision.distance * 100) / 100;
+    if (collision.threshold !== undefined) record.threshold = collision.threshold;
+    deathLog.push(record);
+    if (deathLog.length > 50) deathLog.shift(); // Keep the log bounded over a long session
+
+    const where = `(${record.x}, ${record.y})`;
+    if (collision.cause === 'boundary') {
+        console.warn(`[death] ${player.name} (P${player.id}) hit the ${collision.edge} wall at ${where}; arena is ${arena.width.toFixed(0)}x${arena.height.toFixed(0)}`, record);
+    } else {
+        const owner = collision.cause === 'own-trail' ? 'their own trail' : `Player ${collision.otherPlayerId}'s trail`;
+        console.warn(`[death] ${player.name} (P${player.id}) hit ${owner} at ${where} (gap ${record.distance} < ${record.threshold})`, record);
+    }
+}
+
+/** One fixed-size step of the simulation. Returns false once the round is over. */
+function stepSimulation(context: CanvasRenderingContext2D, currentPlayers: Player[], arena: Arena): boolean {
+    let livingPlayersCount = 0;
+    const collectedPowerupIds = new Set<number>(); // Track IDs of powerups collected this frame
+
+    for (const player of currentPlayers) {
+        // Pass keyStates to updatePlayer
+        updatePlayer(player, keyStates);
+
+        // Check collisions only for living players
+        if (player.isAlive) {
+            // --- Check Player-Trail/Boundary Collisions ---
+            const collisionDetected = checkCollisions(
+                player,
+                arena.width, // Same arena the border is drawn from
+                arena.height,
+                currentPlayers // Pass the full list of players
+            );
+            if (collisionDetected) {
+                player.isAlive = false;
+                recordDeath(player, collisionDetected, arena);
+                eliminationOrder.push(player.id);
+                console.log('Elimination order:', eliminationOrder);
+            } else {
+                // --- Check Player-Powerup Collisions (only if player didn't die) ---
+                if (selectedGameMode === 'Arcade') {
+                    for (const powerup of activePowerups) {
+                        if (collectedPowerupIds.has(powerup.id)) continue; // Already collected this frame
+
+                        const dx = player.x - powerup.x;
+                        const dy = player.y - powerup.y;
+                        const distanceSquared = dx * dx + dy * dy;
+                        const collisionThreshold = (player.radius + powerup.radius) * (player.radius + powerup.radius);
+
+                        if (distanceSquared < collisionThreshold) {
+                            console.log(`Player ${player.id} collected powerup ${powerup.id} (${powerup.type})`);
+                            // Mark for removal (don't modify array while iterating)
+                            collectedPowerupIds.add(powerup.id);
+                            // TODO: Apply effect in next task (8d/8e/8f)
+                            // Apply the effect immediately
+                            applyPowerupEffect(player, powerup, currentPlayers);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Count living players after potential collision
+        if (player.isAlive) {
+            livingPlayersCount++;
+        }
+    }
+
+    // --- Remove Collected Powerups --- 
+    if (collectedPowerupIds.size > 0) {
+        const previousCount = activePowerups.length;
+        activePowerups = activePowerups.filter(powerup => !collectedPowerupIds.has(powerup.id));
+        console.log(`Removed ${previousCount - activePowerups.length} collected powerup(s).`);
+    }
+
+    // Check for Game Over condition (1 or 0 players left)
+    if (livingPlayersCount <= 1 && currentPlayers.length > 1) { // Ensure there were >1 players initially
+        // --- Round End Logic --- 
+        // lastScores = {}; // Reset for the new round's scores - We'll populate this AFTER calculating scores
+        
+        // Determine Rank Order
+        const livingPlayerIds = currentPlayers.filter(p => p.isAlive).map(p => p.id);
+        // Full ranking: survivors first, then the eliminated players in reverse order
+        const finalRanking = [...livingPlayerIds, ...eliminationOrder.slice().reverse()];
+        console.log('Round end ranking (first is best):', finalRanking);
+
+        // Award Points based on Rank (3/2/1/0)
+        const pointsAwarded = [3, 2, 1, 0]; // Points for 1st, 2nd, 3rd, 4th+
+        finalRanking.forEach((playerId, index) => {
+            const player = currentPlayers.find(p => p.id === playerId);
+            if (player) {
+                const points = pointsAwarded[index] ?? 0; // Get points or 0 if rank > 4
+                player.score += points;
+                console.log(`Awarded ${points} points to Player ${player.id}. New score: ${player.score}`);
+            }
+        });
+        
+        // --- Deprecated Winner Score Logic ---
+        // const winner = currentPlayers.find(p => p.isAlive);
+        // if (winner) {
+        //     winner.score++;
+        //     console.log(`Player ${winner.id} wins the round! New score: ${winner.score}`);
+        // }
+        
+        // Store final scores for the next round/session end check
+        lastScores = {}; // Clear before populating
+        currentPlayers.forEach(p => {
+            lastScores[p.id] = p.score;
+        });
+        console.log('Final scores after round:', lastScores);
+
+        // --- Check for Session Win Condition --- 
+        // Use the updated scores directly from the players array or lastScores map
+        const scores = Object.values(lastScores).sort((a, b) => b - a); // Sort scores descending
+        const highestScore = scores[0] ?? 0;
+        const secondHighestScore = scores[1] ?? 0; // Will be undefined if only 1 player, handle below
+        const WIN_SCORE = 30; // Target score
+        const WIN_DIFFERENCE = 2; // Required difference
+
+        // Check win condition: Need >= WIN_SCORE AND (either only 1 player OR win by >= WIN_DIFFERENCE)
+        if (highestScore >= WIN_SCORE && (scores.length < 2 || highestScore >= secondHighestScore + WIN_DIFFERENCE)) {
+            gameState = 'SessionOver';
+            console.log(`Session Over! Player with score ${highestScore} wins the game! (Scores: ${scores.join(', ')})`);
+            // Draw the final frame *before* the Session Over screen
+            drawRunningGameScreen(context, currentPlayers);
+            // Draw Session Over screen immediately after state change
+            drawGameState(context, currentPlayers);
+        } else {
+            gameState = 'GameOver';
+            console.log('Round Over! Starting next round setup. (Scores: ', lastScores, ')');
+            // Draw the final frame *before* the Game Over screen
+            drawRunningGameScreen(context, currentPlayers);
+            // Draw Game Over screen immediately after state change
+            drawGameState(context, currentPlayers);
+        }
+    }
+
+    // The round-end branch above flips gameState away from 'Running'.
+    return gameState === 'Running';
+}
+
 function gameLoop(timestamp: number, context: CanvasRenderingContext2D, currentPlayers: Player[] | null) {
-    // --- Pause Check --- 
+    // --- Pause Check ---
     if (gameState === 'Paused') {
         // If paused, just request the next frame without updating or drawing over the pause screen
-        requestAnimationFrame((ts) => gameLoop(ts, context, currentPlayers)); 
+        lastFrameTimestamp = timestamp; // Don't accumulate time while paused
+        requestAnimationFrame((ts) => gameLoop(ts, context, players));
         return; // Skip the rest of the loop
     }
 
-    // --- Use client dimensions for boundary checks/playable area --- 
-    const canvasWidth = context.canvas.clientWidth; // Use clientWidth
-    const canvasHeight = context.canvas.clientHeight; // Use clientHeight
-    const leaderboardWidth = 250; 
-    const padding = 15; 
-    const playableWidth = canvasWidth - leaderboardWidth - (2 * padding); // Based on clientWidth
+    // --- The arena the simulation and the renderer both use ---
+    const arena = getArena(context.canvas);
 
     // Initialize spawn timer on first frame if needed
     if (lastPowerupSpawnTime === 0 && gameState === 'Running') {
-        lastPowerupSpawnTime = timestamp; 
+        lastPowerupSpawnTime = timestamp;
     }
 
     // --- Handle Powerup Lifetimes (Arcade Mode Only) ---
     if (gameState === 'Running' && selectedGameMode === 'Arcade') {
         const now = performance.now(); // Use consistent time source
         const previousCount = activePowerups.length;
-        activePowerups = activePowerups.filter(powerup => 
+        activePowerups = activePowerups.filter(powerup =>
             now - powerup.createdAt < POWERUP_CONSTANTS.DEFAULT_LIFETIME_MS
         );
         if (activePowerups.length < previousCount) {
@@ -726,138 +1030,32 @@ function gameLoop(timestamp: number, context: CanvasRenderingContext2D, currentP
 
     // --- Update (only if running) ---
     if (gameState === 'Running' && currentPlayers) {
-        let livingPlayersCount = 0;
-        const collectedPowerupIds = new Set<number>(); // Track IDs of powerups collected this frame
+        // Advance the simulation in fixed steps to match elapsed real time.
+        const elapsed = lastFrameTimestamp === null ? FIXED_STEP_MS : timestamp - lastFrameTimestamp;
+        simulationAccumulator += Math.min(Math.max(elapsed, 0), FIXED_STEP_MS * MAX_STEPS_PER_FRAME);
 
-        for (const player of currentPlayers) {
-            // Pass keyStates to updatePlayer
-            updatePlayer(player, keyStates);
-
-            // Check collisions only for living players
-            if (player.isAlive) {
-                // --- Check Player-Trail/Boundary Collisions ---
-                const collisionDetected = checkCollisions(
-                    player,
-                    playableWidth, // Pass playableWidth (now based on clientWidth)
-                    canvasHeight, // Pass clientHeight
-                    currentPlayers // Pass the full list of players
-                );
-                if (collisionDetected) {
-                    player.isAlive = false;
-                    console.log(`Player ${player.id} is out!`);
-                    eliminationOrder.push(player.id);
-                    console.log('Elimination order:', eliminationOrder);
-                } else {
-                    // --- Check Player-Powerup Collisions (only if player didn't die) ---
-                    if (selectedGameMode === 'Arcade') {
-                        for (const powerup of activePowerups) {
-                            if (collectedPowerupIds.has(powerup.id)) continue; // Already collected this frame
-
-                            const dx = player.x - powerup.x;
-                            const dy = player.y - powerup.y;
-                            const distanceSquared = dx * dx + dy * dy;
-                            const collisionThreshold = (player.radius + powerup.radius) * (player.radius + powerup.radius);
-
-                            if (distanceSquared < collisionThreshold) {
-                                console.log(`Player ${player.id} collected powerup ${powerup.id} (${powerup.type})`);
-                                // Mark for removal (don't modify array while iterating)
-                                collectedPowerupIds.add(powerup.id);
-                                // TODO: Apply effect in next task (8d/8e/8f)
-                                // Apply the effect immediately
-                                applyPowerupEffect(player, powerup, currentPlayers);
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Count living players after potential collision
-            if (player.isAlive) {
-                livingPlayersCount++;
-            }
-        }
-
-        // --- Remove Collected Powerups --- 
-        if (collectedPowerupIds.size > 0) {
-            const previousCount = activePowerups.length;
-            activePowerups = activePowerups.filter(powerup => !collectedPowerupIds.has(powerup.id));
-            console.log(`Removed ${previousCount - activePowerups.length} collected powerup(s).`);
-        }
-
-        // Check for Game Over condition (1 or 0 players left)
-        if (livingPlayersCount <= 1 && currentPlayers.length > 1) { // Ensure there were >1 players initially
-            // --- Round End Logic --- 
-            // lastScores = {}; // Reset for the new round's scores - We'll populate this AFTER calculating scores
-            
-            // Determine Rank Order
-            const livingPlayerIds = currentPlayers.filter(p => p.isAlive).map(p => p.id);
-            // Full ranking: survivors first, then the eliminated players in reverse order
-            const finalRanking = [...livingPlayerIds, ...eliminationOrder.slice().reverse()];
-            console.log('Round end ranking (first is best):', finalRanking);
-
-            // Award Points based on Rank (3/2/1/0)
-            const pointsAwarded = [3, 2, 1, 0]; // Points for 1st, 2nd, 3rd, 4th+
-            finalRanking.forEach((playerId, index) => {
-                const player = currentPlayers.find(p => p.id === playerId);
-                if (player) {
-                    const points = pointsAwarded[index] ?? 0; // Get points or 0 if rank > 4
-                    player.score += points;
-                    console.log(`Awarded ${points} points to Player ${player.id}. New score: ${player.score}`);
-                }
-            });
-            
-            // --- Deprecated Winner Score Logic ---
-            // const winner = currentPlayers.find(p => p.isAlive);
-            // if (winner) {
-            //     winner.score++;
-            //     console.log(`Player ${winner.id} wins the round! New score: ${winner.score}`);
-            // }
-            
-            // Store final scores for the next round/session end check
-            lastScores = {}; // Clear before populating
-            currentPlayers.forEach(p => {
-                lastScores[p.id] = p.score;
-            });
-            console.log('Final scores after round:', lastScores);
-
-            // --- Check for Session Win Condition --- 
-            // Use the updated scores directly from the players array or lastScores map
-            const scores = Object.values(lastScores).sort((a, b) => b - a); // Sort scores descending
-            const highestScore = scores[0] ?? 0;
-            const secondHighestScore = scores[1] ?? 0; // Will be undefined if only 1 player, handle below
-            const WIN_SCORE = 30; // Target score
-            const WIN_DIFFERENCE = 2; // Required difference
-
-            // Check win condition: Need >= WIN_SCORE AND (either only 1 player OR win by >= WIN_DIFFERENCE)
-            if (highestScore >= WIN_SCORE && (scores.length < 2 || highestScore >= secondHighestScore + WIN_DIFFERENCE)) {
-                gameState = 'SessionOver';
-                console.log(`Session Over! Player with score ${highestScore} wins the game! (Scores: ${scores.join(', ')})`);
-                 // Draw the final frame *before* the Session Over screen
-                 if (ctx) drawRunningGameScreen(ctx, players);
-                 // Draw Session Over screen immediately after state change
-                 if (ctx) drawGameState(ctx, players);
-            } else {
-                gameState = 'GameOver';
-                console.log('Round Over! Starting next round setup. (Scores: ', lastScores, ')');
-                 // Draw the final frame *before* the Game Over screen
-                 if (ctx) drawRunningGameScreen(ctx, players);
-                 // Draw Game Over screen immediately after state change
-                 if (ctx) drawGameState(ctx, players);
+        let steps = 0;
+        while (simulationAccumulator >= FIXED_STEP_MS && steps < MAX_STEPS_PER_FRAME) {
+            simulationAccumulator -= FIXED_STEP_MS;
+            steps++;
+            if (!stepSimulation(context, currentPlayers, arena)) {
+                simulationAccumulator = 0; // Round is over; stop stepping
+                break;
             }
         }
 
         // --- Draw Running Game Screen (Only if still Running) ---
-        // Moved the drawing calls for GameOver/SessionOver above to ensure the final frame is shown under the overlay.
-        // This block now only handles the normal running state drawing.
-        if (gameState === 'Running') { // Add this check
+        // The round-end branch draws its own final frame plus the overlay.
+        if (gameState === 'Running') {
             drawRunningGameScreen(context, currentPlayers);
         }
     }
+    lastFrameTimestamp = timestamp;
 
     // --- Draw (General - Now mostly handled by state-specific calls) ---
     // The main game elements are drawn above IF the state is Running.
-    // Overlays/Menus for other states (WaitingToStart, Paused, GameOver, SessionOver) 
-    // are drawn via direct calls to drawGameState() when those states are entered 
+    // Overlays/Menus for other states (WaitingToStart, Paused, GameOver, SessionOver)
+    // are drawn via direct calls to drawGameState() when those states are entered
     // or initially on load.
 
     // Request the next frame
@@ -969,62 +1167,116 @@ function drawRoundedRect(ctx: CanvasRenderingContext2D, x: number, y: number, wi
 
 // --- Helper to draw the current game screen (used by Running and Paused states) ---
 function drawRunningGameScreen(context: CanvasRenderingContext2D, currentPlayers: Player[] | null) {
-    // --- Use client dimensions for CSS layout --- 
+    // --- Use client dimensions for CSS layout ---
     const canvasWidth_css = context.canvas.clientWidth; // Use clientWidth
     const canvasHeight_css = context.canvas.clientHeight; // Use clientHeight
-    const leaderboardWidth_css = 250; 
-    const padding_css = 15; 
-    const playableWidth_css = canvasWidth_css - leaderboardWidth_css - (2 * padding_css); 
-    
-    // --- Calculate scaled values --- 
-    const canvasWidth_scaled = canvasWidth_css * dpi;
-    const canvasHeight_scaled = canvasHeight_css * dpi;
-    const playableWidth_scaled = playableWidth_css * dpi;
-    const playableHeight_scaled = canvasHeight_scaled; // Height isn't reduced by leaderboard
+    const arena = getArena(context.canvas);
 
-    // Draw Background Gradient
-    const gradient = context.createLinearGradient(0, 0, 0, canvasHeight_scaled); // Use scaled height
-    gradient.addColorStop(0, '#1a0a2a'); 
-    gradient.addColorStop(1, '#0a0a0a'); 
+    // Draw Background Gradient (full canvas, in device pixels)
+    const gradient = context.createLinearGradient(0, 0, 0, canvasHeight_css * dpi);
+    gradient.addColorStop(0, '#1a0a2a');
+    gradient.addColorStop(1, '#0a0a0a');
     context.fillStyle = gradient;
-    context.fillRect(0, 0, canvasWidth_scaled, canvasHeight_scaled); // Use scaled dimensions
+    context.fillRect(0, 0, canvasWidth_css * dpi, canvasHeight_css * dpi);
 
-    // Draw Playable Area Border
-    context.strokeStyle = 'rgba(200, 200, 200, 0.5)'; 
-    // --- Scale Line Width --- 
-    context.lineWidth = 2 * dpi; 
-    context.strokeRect(1 * dpi, 1 * dpi, playableWidth_scaled - 2 * dpi, playableHeight_scaled - 2 * dpi); // Use scaled coords/dimensions
+    // --- Everything below is drawn in game (CSS pixel) coordinates ---
+    // Scaling the context here is what keeps the visible arena identical to the
+    // arena checkCollisions() uses. Drawing the border scaled while drawing the
+    // players unscaled is what used to put an invisible wall halfway across the
+    // screen on Retina displays.
+    context.save();
+    context.scale(dpi, dpi);
+
+    // Draw Playable Area Border - the stroke sits just inside the wall, so its
+    // outer edge is exactly the boundary a player dies on.
+    context.strokeStyle = 'rgba(200, 200, 200, 0.5)';
+    context.lineWidth = 2;
+    context.strokeRect(1, 1, arena.width - 2, arena.height - 2);
 
     // Draw Trails
     if (currentPlayers) {
         for (const player of currentPlayers) {
-            // --- Pass DPI to drawTrail if it needs scaling --- 
-            // Assuming drawTrail handles scaling internally or takes scaled values
-            drawTrail(context, player); // Might need update if drawTrail isn't scaling
+            drawTrail(context, player);
         }
     }
 
     // Draw Powerups (always draw if they exist, even if paused)
     // This ensures they don't disappear when pausing
     for (const powerup of activePowerups) {
-        // --- Pass DPI to drawPowerup if it needs scaling --- 
-        // Assuming drawPowerup handles scaling internally or takes scaled values
-        drawPowerup(context, powerup); // Might need update if drawPowerup isn't scaling
+        drawPowerup(context, powerup);
     }
 
     // Draw Player Heads
     if (currentPlayers) {
         for (const player of currentPlayers) {
-            if (player.isAlive) { 
-                 // --- Pass DPI to drawPlayer if it needs scaling --- 
-                 // Assuming drawPlayer handles scaling internally or takes scaled values
-                drawPlayer(context, player); // Might need update if drawPlayer isn't scaling
+            if (player.isAlive) {
+                drawPlayer(context, player);
             }
         }
     }
+
+    if (debugOverlay) {
+        drawDebugOverlay(context, currentPlayers, arena);
+    }
+
+    context.restore();
+
     // Draw Leaderboard (always draw)
     // drawLeaderboard now handles its own scaling
     drawLeaderboard(context, players);
+}
+
+// --- Debug Overlay (F2) ---
+// Draws exactly what the collision code sees: the arena walls and every
+// hitbox. If something on screen disagrees with this overlay, the bug is a
+// coordinate-space mismatch.
+function drawDebugOverlay(context: CanvasRenderingContext2D, currentPlayers: Player[] | null, arena: Arena) {
+    context.save();
+
+    // Collision boundary
+    context.strokeStyle = 'rgba(255, 0, 0, 0.9)';
+    context.lineWidth = 1;
+    context.strokeRect(0, 0, arena.width, arena.height);
+
+    if (currentPlayers) {
+        for (const player of currentPlayers) {
+            // Trail hitboxes (sampled, so this stays cheap)
+            context.strokeStyle = 'rgba(255, 0, 0, 0.25)';
+            context.beginPath();
+            for (let i = 0; i < player.path.length; i += 6) {
+                const point = player.path[i];
+                if (!point) continue;
+                const r = point.r + player.radius;
+                context.moveTo(point.x + r, point.y);
+                context.arc(point.x, point.y, r, 0, Math.PI * 2);
+            }
+            context.stroke();
+
+            if (!player.isAlive) continue;
+
+            // The band of trail behind the head that can't kill its owner
+            context.strokeStyle = 'rgba(0, 255, 255, 0.8)';
+            context.beginPath();
+            context.arc(player.x, player.y, player.radius, 0, Math.PI * 2);
+            context.stroke();
+        }
+    }
+
+    // Live readout
+    context.fillStyle = 'rgba(255, 255, 255, 0.85)';
+    context.font = "12px 'Poppins', monospace";
+    context.textAlign = 'left';
+    context.textBaseline = 'top';
+    const lines = [
+        `arena ${arena.width.toFixed(0)}x${arena.height.toFixed(0)} css px | dpr ${dpi} | canvas ${context.canvas.width}x${context.canvas.height}`,
+        ...(currentPlayers ?? []).map(p =>
+            `P${p.id} ${p.name}${p.isAlive ? '' : ' (out)'} (${p.x.toFixed(0)}, ${p.y.toFixed(0)}) trail=${getTrailRadius(p).toFixed(1)} pts=${p.path.length} ${Object.keys(p.activeEffects).join(',')}`
+        ),
+        ...deathLog.slice(-3).map(d => `died: ${d.name} ${d.cause}${d.edge ? ' ' + d.edge : ''} @(${d.x}, ${d.y})`),
+    ];
+    lines.forEach((line, i) => context.fillText(line, 6, 6 + i * 14));
+
+    context.restore();
 }
 
 // --- Draw Game State Function ---
@@ -1493,7 +1745,7 @@ function drawGameState(context: CanvasRenderingContext2D, currentPlayers: Player
         const exitPromptY = boxY_scaled + boxHeight_scaled - 25 * dpi; // Keep near bottom
 
         // Draw Game Over text ("Konec Hry!")
-        context.font = `bold 44 * dpi}px ${defaultFont}`; 
+        context.font = `bold ${44 * dpi}px ${defaultFont}`;
         context.fillStyle = 'white'; 
         context.fillText('Konec Hry!', scaledCenterX_scaled, konecHryY);
 
@@ -1630,6 +1882,44 @@ function drawGameState(context: CanvasRenderingContext2D, currentPlayers: Player
     context.textBaseline = 'alphabetic'; 
     context.fillStyle = 'black'; 
 }
+
+// --- Test / Debug Hook ---
+// Exposes the state the simulation actually uses, so automated tests (and the
+// browser console) can check that what is drawn matches what kills you.
+declare global {
+    interface Window {
+        curveChaos: {
+            getState: () => GameState;
+            getArena: () => Arena;
+            getDpi: () => number;
+            getPlayers: () => Player[];
+            getDeaths: () => DeathRecord[];
+            setDebugOverlay: (on: boolean) => void;
+            start: (mode: GameMode, playerCount: number) => void;
+        };
+    }
+}
+
+window.curveChaos = {
+    getState: () => gameState,
+    getArena: () => getArena(canvas),
+    getDpi: () => dpi,
+    getPlayers: () => players,
+    getDeaths: () => deathLog,
+    setDebugOverlay: (on: boolean) => {
+        debugOverlay = on;
+        setVerboseLogging(on);
+    },
+    start: (mode: GameMode, playerCount: number) => {
+        selectedGameMode = mode;
+        selectedPlayerCount = playerCount;
+        assignInitialPlayerNames(playerCount);
+        lastScores = {};
+        deathLog.length = 0;
+        players = initializeGame(canvas, playerCount, lastScores);
+        gameState = 'Running';
+    },
+};
 
 // --- Start Game ---
 resizeCanvas(); // Initial sizing of the canvas

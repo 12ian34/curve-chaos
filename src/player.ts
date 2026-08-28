@@ -13,6 +13,15 @@ export const NAME_LISTS = {
     German: GERMAN_NAMES,
 };
 
+// A single recorded point of a trail. `r` is the trail radius that was active
+// when the point was laid down, so the trail is drawn and collided against with
+// exactly the same width (see THIN_TRAIL / THICK_TRAIL).
+export interface TrailPoint {
+    x: number;
+    y: number;
+    r: number;
+}
+
 export interface Player {
     id: number;
     name: string; // Added player name
@@ -25,7 +34,7 @@ export interface Player {
     isTurningRight: boolean;
     turnSpeed: number; // Radians per frame
     radius: number; // Size of the player's head
-    path: ({ x: number; y: number } | null)[]; // Array of points (or null for gaps) representing the trail
+    path: (TrailPoint | null)[]; // Array of points (or null for gaps) representing the trail
     isAlive: boolean; // Is the player currently alive?
     score: number; // Player's score for the session
     // --- Trail Hole Mechanic State ---
@@ -123,7 +132,7 @@ export function createPlayer(id: number, name: string, x: number, y: number, ang
         isTurningRight: false,
         turnSpeed: Math.PI / 60, // ~3 degrees per frame
         radius: 5, // Base radius
-        path: [{ x, y }], // Start the path with the initial position
+        path: [{ x, y, r: 5 }], // Start the path with the initial position
         isAlive: true, // Player starts alive
         score: initialScore, // Initialize score
         // --- Trail Hole ---
@@ -132,6 +141,29 @@ export function createPlayer(id: number, name: string, x: number, y: number, ang
         // --- Active Effects ---
         activeEffects: {}, // Initialize as empty object
     };
+}
+
+// --- Verbose per-frame logging (holes, expiring effects, ...) ---
+// Off by default so the console stays readable; toggled from main.ts (F2).
+let verboseLogging = false;
+export function setVerboseLogging(enabled: boolean): void {
+    verboseLogging = enabled;
+}
+function debugLog(...args: unknown[]): void {
+    if (verboseLogging) console.log(...args);
+}
+
+// The trail radius currently in effect for a player. Used both when laying down
+// trail points and when drawing them, so what you see is what you collide with.
+export function getTrailRadius(player: Player): number {
+    let r = player.radius;
+    if (player.activeEffects.THIN_TRAIL) {
+        r = Math.max(1, r * POWERUP_CONSTANTS.THIN_TRAIL.TRAIL_RADIUS_MULTIPLIER);
+    }
+    if (player.activeEffects.THICK_TRAIL) {
+        r *= POWERUP_CONSTANTS.THICK_TRAIL.TRAIL_RADIUS_MULTIPLIER;
+    }
+    return r;
 }
 
 export function updatePlayer(player: Player, keyStates: { [key: string]: boolean }): void {
@@ -146,7 +178,7 @@ export function updatePlayer(player: Player, keyStates: { [key: string]: boolean
         if (player.activeEffects.hasOwnProperty(effectType)) {
             const expiryTime = player.activeEffects[effectType as PowerupType];
             if (expiryTime && now >= expiryTime) {
-                console.log(`Effect ${effectType} expired for Player ${player.id}`);
+                debugLog(`Effect ${effectType} expired for Player ${player.id}`);
                 delete player.activeEffects[effectType as PowerupType];
             }
         }
@@ -157,7 +189,7 @@ export function updatePlayer(player: Player, keyStates: { [key: string]: boolean
         player.holeTimer--;
         if (player.holeTimer <= 0) {
             player.isMakingHole = false;
-            console.log(`Player ${player.id} finished making hole.`);
+            debugLog(`Player ${player.id} finished making hole.`);
         }
     }
 
@@ -168,7 +200,7 @@ export function updatePlayer(player: Player, keyStates: { [key: string]: boolean
     if (!player.isMakingHole && Math.random() < HOLE_CHANCE_PER_UPDATE) {
         player.isMakingHole = true;
         player.holeTimer = HOLE_DURATION_FRAMES;
-        console.log(`Player ${player.id} started making hole for ${HOLE_DURATION_FRAMES} frames.`);
+        debugLog(`Player ${player.id} started making hole for ${HOLE_DURATION_FRAMES} frames.`);
     }
 
     // Determine turning based on player controls and keyStates
@@ -215,7 +247,7 @@ export function updatePlayer(player: Player, keyStates: { [key: string]: boolean
 
     // Add the new position to the path ONLY if not making a hole
     if (!player.isMakingHole) {
-        player.path.push({ x: player.x, y: player.y });
+        player.path.push({ x: player.x, y: player.y, r: getTrailRadius(player) });
     } else {
         // Push null to indicate a break in the trail for drawing purposes
         // Check if the last element isn't already null to avoid consecutive nulls
@@ -225,63 +257,121 @@ export function updatePlayer(player: Player, keyStates: { [key: string]: boolean
     }
 }
 
-// Returns true if a collision is detected, false otherwise.
+// Describes exactly why a player died, so deaths can be logged and verified
+// instead of just "player is out".
+export interface CollisionInfo {
+    cause: 'boundary' | 'own-trail' | 'trail';
+    x: number; // Where the player was when it died
+    y: number;
+    /** Which edge was crossed (boundary collisions only). */
+    edge?: 'left' | 'right' | 'top' | 'bottom';
+    /** The player whose trail was hit (trail collisions only). */
+    otherPlayerId?: number;
+    /** The trail point that was hit, and how close the head got to it. */
+    hit?: { x: number; y: number; r: number; index: number };
+    distance?: number;
+    threshold?: number;
+}
+
+/**
+ * How much trail directly behind the head cannot kill its own owner, in pixels
+ * of travelled distance. It has to be comfortably larger than the collision
+ * threshold, but smaller than the tightest turn the player can make (turn
+ * radius is speed / turnSpeed ~= 38px, so the trail can never come back within
+ * ~2x that distance on its own).
+ */
+function selfImmuneDistance(player: Player): number {
+    return 2 * (player.radius + getTrailRadius(player)) + 10;
+}
+
+/**
+ * Index of the most recent own-trail point that is still allowed to kill the
+ * player. Everything after it is too close behind the head. Returns -1 when the
+ * whole trail is within the immune distance.
+ *
+ * This is measured in distance travelled rather than "the last N points",
+ * because points are laid down at a rate that varies with speed (SPEED_BOOST /
+ * SLOW_OTHERS) and pauses entirely while a hole is being made.
+ */
+function lastLethalOwnPointIndex(player: Player): number {
+    const immuneDistance = selfImmuneDistance(player);
+    let travelled = 0;
+    let previous: TrailPoint | null = null;
+
+    for (let i = player.path.length - 1; i >= 0; i--) {
+        const point = player.path[i];
+        if (!point) continue; // Gaps hold no position; treat them as zero length
+        const fromX = previous ? previous.x : player.x;
+        const fromY = previous ? previous.y : player.y;
+        travelled += Math.hypot(fromX - point.x, fromY - point.y);
+        previous = point;
+        if (travelled >= immuneDistance) return i;
+    }
+    return -1;
+}
+
+// Returns details of the collision, or null when the player is in the clear.
 export function checkCollisions(
     player: Player,
     playableWidth: number, // Use width of the playable area
     canvasHeight: number,
     allPlayers: Player[] // Add all players for inter-player collision checks
-): boolean {
+): CollisionInfo | null {
     // --- Invincibility Check ---
     // If the player is currently making a hole OR has INVINCIBLE powerup, they are temporarily invincible.
     if (player.isMakingHole || player.activeEffects.INVINCIBLE) {
-        // Optional: Could log this or add visual feedback
-        // console.log(`Player ${player.id} is invincible (making hole: ${player.isMakingHole}, powerup: ${!!player.activeEffects.INVINCIBLE}).`);
-        return false; // No collision check needed
+        return null; // No collision check needed
     }
 
     // --- Ghost Mode Check ---
     if (player.activeEffects.GHOST_MODE) {
-        // console.log(`Player ${player.id} is ghosting.`);
-        return false; // No collision check needed
+        return null; // No collision check needed
     }
 
     // --- Boundary Check ---
-    if (player.x - player.radius < 0 || 
-        player.x + player.radius > playableWidth || // Use playableWidth for right edge
-        player.y - player.radius < 0 || 
-        player.y + player.radius > canvasHeight) {
-        console.log(`Player ${player.id} hit boundary at (${player.x.toFixed(1)}, ${player.y.toFixed(1)})`);
-        return true; // Collision detected
+    let edge: CollisionInfo['edge'] | undefined;
+    if (player.x - player.radius < 0) edge = 'left';
+    else if (player.x + player.radius > playableWidth) edge = 'right';
+    else if (player.y - player.radius < 0) edge = 'top';
+    else if (player.y + player.radius > canvasHeight) edge = 'bottom';
+
+    if (edge) {
+        return { cause: 'boundary', x: player.x, y: player.y, edge };
     }
 
     // --- Trail Collision Check (Self and Others) ---
-    const skipSegments = 20; // Number of recent path points to ignore for self-collision
-    
     for (const otherPlayer of allPlayers) {
-        // Check collision against the path of 'otherPlayer'
-        for (let i = 0; i < otherPlayer.path.length; i++) {
-            // Skip recent segments only when checking against self
-            if (player.id === otherPlayer.id && i >= otherPlayer.path.length - skipSegments) {
-                continue; 
-            }
+        const isSelf = player.id === otherPlayer.id;
+        // Trail directly behind your own head can't kill you.
+        const lastLethalIndex = isSelf ? lastLethalOwnPointIndex(player) : otherPlayer.path.length - 1;
 
+        // Check collision against the path of 'otherPlayer'
+        for (let i = 0; i <= lastLethalIndex; i++) {
             const point = otherPlayer.path[i];
-            if (!point) continue; 
+            if (!point) continue;
 
             const dx = player.x - point.x;
             const dy = player.y - point.y;
             const distanceSquared = dx * dx + dy * dy;
-            const collisionThreshold = (player.radius + otherPlayer.radius) * (player.radius + otherPlayer.radius);
+            // Use the width the trail actually had when this point was drawn,
+            // so a visibly thin trail is thin to collide with too.
+            const threshold = player.radius + point.r;
 
-            if (distanceSquared < collisionThreshold) {
-                console.log(`Player ${player.id} collided with trail of Player ${otherPlayer.id} at point ${i}`);
-                return true; // Collision detected
+            if (distanceSquared < threshold * threshold) {
+                return {
+                    cause: isSelf ? 'own-trail' : 'trail',
+                    x: player.x,
+                    y: player.y,
+                    otherPlayerId: otherPlayer.id,
+                    hit: { x: point.x, y: point.y, r: point.r, index: i },
+                    distance: Math.sqrt(distanceSquared),
+                    threshold,
+                };
             }
         }
     }
 
-    return false; // No collision detected
+    return null; // No collision detected
 }
 
 export function drawPlayer(ctx: CanvasRenderingContext2D, player: Player): void {
@@ -352,51 +442,55 @@ export function drawTrail(ctx: CanvasRenderingContext2D, player: Player): void {
     // Always draw the trail, even if the player is dead
     if (player.path.length < 2) return;
 
-    // --- Calculate Effective Trail Width ---
-    let effectiveRadius = player.radius;
-    if (player.activeEffects.THIN_TRAIL) {
-        effectiveRadius *= POWERUP_CONSTANTS.THIN_TRAIL.TRAIL_RADIUS_MULTIPLIER;
-        effectiveRadius = Math.max(1, effectiveRadius); 
-    }
-    if (player.activeEffects.THICK_TRAIL) { // Added check for Thick Trail
-        effectiveRadius *= POWERUP_CONSTANTS.THICK_TRAIL.TRAIL_RADIUS_MULTIPLIER;
-    }
-
-    ctx.lineWidth = effectiveRadius * 2; // Trail thickness based on effective radius
     ctx.strokeStyle = player.color; // Use player's color for the trail
     ctx.lineCap = 'round'; // Smoother line ends
     ctx.lineJoin = 'round'; // Smoother line joins
 
-    let currentSegmentStarted = false;
+    // Each point remembers the trail radius it was drawn with, so the width of
+    // old trail doesn't retroactively change when THIN_TRAIL / THICK_TRAIL
+    // starts or expires - and so the drawn width always matches the width
+    // checkCollisions() uses.
+    let segmentStarted = false;
+    let segmentRadius = player.radius;
+
+    const strokeSegment = () => {
+        if (!segmentStarted) return;
+        ctx.lineWidth = segmentRadius * 2;
+        ctx.stroke();
+        segmentStarted = false;
+    };
 
     // Iterate through path segments, handling nulls (gaps)
     for (let i = 0; i < player.path.length; i++) {
         const point = player.path[i];
 
-        if (point) {
-            // If it's a valid point
-            if (!currentSegmentStarted) {
-                // Start a new line segment if we weren't already in one
-                ctx.beginPath(); 
-                ctx.moveTo(point.x, point.y);
-                currentSegmentStarted = true;
-            } else {
-                // Continue the current line segment
-                ctx.lineTo(point.x, point.y);
-            }
+        if (!point) {
+            // A null is a gap marker: end the current segment, leaving a hole.
+            strokeSegment();
+            continue;
+        }
+
+        if (!segmentStarted) {
+            // Start a new line segment if we weren't already in one
+            ctx.beginPath();
+            ctx.moveTo(point.x, point.y);
+            segmentStarted = true;
+            segmentRadius = point.r;
+        } else if (point.r !== segmentRadius) {
+            // Width changed here: finish the old segment at this point, then
+            // start a fresh one from the same point at the new width.
+            ctx.lineTo(point.x, point.y);
+            strokeSegment();
+            ctx.beginPath();
+            ctx.moveTo(point.x, point.y);
+            segmentStarted = true;
+            segmentRadius = point.r;
         } else {
-            // If it's null (a gap marker)
-            if (currentSegmentStarted) {
-                // If we were drawing a segment, stroke it now and end it
-                ctx.stroke(); 
-                currentSegmentStarted = false;
-            }
-            // Do nothing else for null, effectively creating a gap
+            // Continue the current line segment
+            ctx.lineTo(point.x, point.y);
         }
     }
 
     // Stroke any remaining segment that wasn't ended by a null
-    if (currentSegmentStarted) {
-        ctx.stroke();
-    }
+    strokeSegment();
 } 
