@@ -23,7 +23,12 @@ multiplayer game inspired by "Achtung, die Kurve!"
 
 ### winning
 
-The first player to reach 30 points with a lead of at least 2 points wins the session.
+You score one point for every opponent you outlast, so a round is 1-0 in a 1v1,
+2/1/0 with three players and 3/2/1/0 with four.
+
+The session target scales the same way - 10 points per opponent, so first to 10
+in a 1v1, 20 for three players, 30 for four - and must be won by at least 2
+points. The current target is shown under the scoreboard.
 
 ## features
 
@@ -33,20 +38,20 @@ check .cursor/scratchpad.md for full planning and requirements doc, including fu
 
 *   **Multiplayer:** Supports 1-4 local players.
 *   **Classic Mode:** Standard gameplay - avoid walls and trails.
-*   **Arcade Mode:** Classic gameplay with added power-ups:
-    *   Speed Boost (Self)
-    *   Slow Others
-    *   Thin Trail (Self)
-    *   Invincibility (Self)
-    *   Reverse Controls (Self)
-    *   Ghost Mode (Self)
-    *   Thick Trail (Self)
-    *   Clear Own Trail (Self)
-    *   Random Teleport (Self)
+*   **Arcade Mode:** Classic gameplay with added power-ups. Every pickup shows
+    whether it helps or hurts, by both colour and outline shape (so it still
+    reads if you can't tell the green from the red):
+    *   🟢 **Good** - green circle: Speed Boost, Slow Others, Thin Trail,
+        Invincibility, Ghost Mode, Clear Own Trail
+    *   🛑 **Bad** - red octagon: Reverse Controls, Thick Trail (both apply to
+        *you*, so steer around these)
+    *   🔶 **Wildcard** - amber diamond: Random Teleport
+    The ring around your own head follows the same code, so you can see what
+    you're carrying; a bad effect flashes and always wins over a good one.
 *   **Random Names:** Players are assigned random names from various lists (English, Norwegian, Swedish, German).
 *   **Configurable Controls:** Player controls can be re-bound via the main menu.
-*   **Scoring System:** Points awarded based on survival rank each round (3/2/1/0).
-*   **Session Play:** The game continues over multiple rounds until one player reaches 30 points with at least a 2-point lead.
+*   **Scoring System:** One point per opponent outlasted, so a 1v1 round is 1-0.
+*   **Session Play:** The game continues until one player reaches the target (10 points per opponent) with at least a 2-point lead.
 *   **Pause/Resume:** The game can be paused and resumed using the Space bar.
 *   **Randomized Starts:** Players begin each round at random positions.
 *   **Responsive:** Uses the full browser window.

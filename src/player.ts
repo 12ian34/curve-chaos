@@ -1,4 +1,4 @@
-import { PowerupType, POWERUP_CONSTANTS } from './powerup'; // Import PowerupType and CONSTANTS
+import { PowerupType, POWERUP_CONSTANTS, KIND_STYLES, getPowerupKind, traceKindShape } from './powerup'; // Import PowerupType, CONSTANTS and kind styling
 
 // --- Constants for Names ---
 const ENGLISH_NAMES = ['Ace', 'Bolt', 'Comet', 'Duke', 'Echo', 'Flash', 'Ghost', 'Hawk', 'Jett', 'King'];
@@ -274,6 +274,43 @@ export interface CollisionInfo {
 }
 
 /**
+ * Effects that let a player through the arena walls. They wrap the player to
+ * the opposite edge rather than letting them fly off into the void - see
+ * wrapAroundWalls().
+ */
+export function canPassWalls(player: Player): boolean {
+    return !!(player.activeEffects.INVINCIBLE || player.activeEffects.GHOST_MODE);
+}
+
+/**
+ * Move a wall-passing player who has left the arena around to the other side.
+ * Returns true if the player was moved. Call this after updatePlayer() and
+ * before checkCollisions() so the wrapped position is the one that's tested.
+ */
+export function wrapAroundWalls(player: Player, playableWidth: number, canvasHeight: number): boolean {
+    if (!player.isAlive || !canPassWalls(player)) return false;
+
+    const r = player.radius;
+    let { x, y } = player;
+    let wrapped = false;
+
+    // Only wrap once fully out of sight, so the exit and entry read clearly.
+    if (x < -r) { x = playableWidth + r; wrapped = true; }
+    else if (x > playableWidth + r) { x = -r; wrapped = true; }
+    if (y < -r) { y = canvasHeight + r; wrapped = true; }
+    else if (y > canvasHeight + r) { y = -r; wrapped = true; }
+
+    if (!wrapped) return false;
+
+    player.x = x;
+    player.y = y;
+    // Break the trail so no line is drawn straight across the arena.
+    player.path.push(null);
+    player.path.push({ x, y, r: getTrailRadius(player) });
+    return true;
+}
+
+/**
  * How much trail directly behind the head cannot kill its own owner, in pixels
  * of travelled distance. It has to be comfortably larger than the collision
  * threshold, but smaller than the tightest turn the player can make (turn
@@ -317,26 +354,28 @@ export function checkCollisions(
     canvasHeight: number,
     allPlayers: Player[] // Add all players for inter-player collision checks
 ): CollisionInfo | null {
-    // --- Invincibility Check ---
-    // If the player is currently making a hole OR has INVINCIBLE powerup, they are temporarily invincible.
-    if (player.isMakingHole || player.activeEffects.INVINCIBLE) {
-        return null; // No collision check needed
-    }
-
-    // --- Ghost Mode Check ---
-    if (player.activeEffects.GHOST_MODE) {
-        return null; // No collision check needed
-    }
-
     // --- Boundary Check ---
-    let edge: CollisionInfo['edge'] | undefined;
-    if (player.x - player.radius < 0) edge = 'left';
-    else if (player.x + player.radius > playableWidth) edge = 'right';
-    else if (player.y - player.radius < 0) edge = 'top';
-    else if (player.y + player.radius > canvasHeight) edge = 'bottom';
+    // The walls are lethal even while making a hole: a hole is a gap in your
+    // own trail, not a licence to leave the arena. Without this a hole opening
+    // near an edge carried the player ~22px past the wall before killing them,
+    // which looked like dying in empty space outside the border.
+    if (!canPassWalls(player)) {
+        let edge: CollisionInfo['edge'] | undefined;
+        if (player.x - player.radius < 0) edge = 'left';
+        else if (player.x + player.radius > playableWidth) edge = 'right';
+        else if (player.y - player.radius < 0) edge = 'top';
+        else if (player.y + player.radius > canvasHeight) edge = 'bottom';
 
-    if (edge) {
-        return { cause: 'boundary', x: player.x, y: player.y, edge };
+        if (edge) {
+            return { cause: 'boundary', x: player.x, y: player.y, edge };
+        }
+    }
+
+    // --- Trail Immunity ---
+    // Making a hole, or holding INVINCIBLE / GHOST_MODE, means trails can't
+    // touch you.
+    if (player.isMakingHole || player.activeEffects.INVINCIBLE || player.activeEffects.GHOST_MODE) {
+        return null; // No trail check needed
     }
 
     // --- Trail Collision Check (Self and Others) ---
@@ -374,6 +413,25 @@ export function checkCollisions(
     return null; // No collision detected
 }
 
+// Which active effect the head indicator should show. Handicaps come first so
+// they can't be masked by a simultaneous bonus.
+const EFFECT_DISPLAY_ORDER: PowerupType[] = [
+    'REVERSE_CONTROLS',
+    'THICK_TRAIL',
+    'GHOST_MODE',
+    'INVINCIBLE',
+    'SPEED_BOOST',
+    'SLOW_OTHERS',
+    'THIN_TRAIL',
+];
+
+function getDominantEffect(player: Player): PowerupType | null {
+    for (const effect of EFFECT_DISPLAY_ORDER) {
+        if (player.activeEffects[effect]) return effect;
+    }
+    return null;
+}
+
 export function drawPlayer(ctx: CanvasRenderingContext2D, player: Player): void {
     // Don't draw head of dead players
     if (!player.isAlive) return;
@@ -381,47 +439,50 @@ export function drawPlayer(ctx: CanvasRenderingContext2D, player: Player): void 
     const originalAlpha = ctx.globalAlpha; // Store original alpha
     const originalLineWidth = ctx.lineWidth; // Store original line width
 
-    // --- Apply Visual Effects --- 
-    let outerRadius = player.radius + 2; // Radius for effect indicator circle
+    // --- Apply Visual Effects ---
+    // The ring around your head is coloured by whether what you're carrying is
+    // good or bad, matching the colour of the pickup it came from. A bad effect
+    // always wins the ring, so a handicap is never hidden by a bonus.
+    const outerRadius = player.radius + 2; // Radius for effect indicator circle
+    const activeEffect = getDominantEffect(player);
     let effectColor: string | null = null;
     let setAlpha = false; // Flag if alpha was explicitly set for an effect
 
-    if (player.activeEffects.SPEED_BOOST) {
-        effectColor = POWERUP_CONSTANTS.SPEED_BOOST.COLOR;
+    const activeKind = activeEffect ? getPowerupKind(activeEffect) : null;
+    if (activeKind) {
+        effectColor = KIND_STYLES[activeKind].color;
+        if (activeKind === 'bad' && Math.floor(performance.now() / 150) % 2 === 0) {
+            effectColor = '#ffffff'; // Flash, so a handicap is impossible to miss
+        }
     }
+
     if (player.activeEffects.INVINCIBLE || player.isMakingHole) { // Also show for hole invincibility
-        effectColor = POWERUP_CONSTANTS.INVINCIBLE.COLOR;
+        effectColor = effectColor ?? KIND_STYLES.good.color;
         ctx.globalAlpha = 0.6 + Math.sin(performance.now() / 100) * 0.2; // Simple pulse
         setAlpha = true;
     }
-    if (player.activeEffects.SLOW_OTHERS) {
-        effectColor = POWERUP_CONSTANTS.SLOW_OTHERS.COLOR;
-    }
-    if (player.activeEffects.REVERSE_CONTROLS) {
-        effectColor = POWERUP_CONSTANTS.REVERSE_CONTROLS.COLOR;
-        if (Math.floor(performance.now() / 150) % 2 === 0) {
-             effectColor = 'rgba(255, 255, 255, 0.6)'; // Flash white
-        }
-    }
-    // --- New Effect Visuals ---
     if (player.activeEffects.GHOST_MODE) {
-        effectColor = POWERUP_CONSTANTS.GHOST_MODE.COLOR;
         ctx.globalAlpha = 0.4; // Make player semi-transparent
         setAlpha = true;
-    }
-    if (player.activeEffects.THICK_TRAIL) {
-        // Visual effect is on the trail itself, but maybe a subtle indicator?
-        effectColor = POWERUP_CONSTANTS.THICK_TRAIL.COLOR; 
     }
     // Instantaneous effects don't have visuals here
 
     // --- Draw Effect Indicator (if any) ---
     if (effectColor) {
-        ctx.beginPath();
-        ctx.arc(player.x, player.y, outerRadius, 0, Math.PI * 2);
+        // The indicator takes the shape of its kind, exactly like the pickup it
+        // came from: circle = good, octagon = bad, diamond = wildcard. That way
+        // a red "bad" ring on the red player still reads as bad.
+        const shape = KIND_STYLES[activeKind ?? 'good'];
+
+        // Dark backing first: a green "good" ring would otherwise vanish into
+        // the green player's own trail.
+        traceKindShape(ctx, player.x, player.y, outerRadius + 1.5, shape.sides, shape.rotation);
+        ctx.fillStyle = 'rgba(10, 10, 16, 0.9)';
+        ctx.fill();
+
+        traceKindShape(ctx, player.x, player.y, outerRadius, shape.sides, shape.rotation);
         ctx.fillStyle = effectColor;
         ctx.fill();
-        ctx.closePath();
     }
 
     // --- Draw Player Head ---

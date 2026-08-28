@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createPlayer, updatePlayer, checkCollisions, getTrailRadius, Player } from '../src/player';
+import { createPlayer, updatePlayer, checkCollisions, getTrailRadius, wrapAroundWalls, Player } from '../src/player';
 
 const ARENA = { width: 800, height: 600 };
 
@@ -162,7 +162,7 @@ test('a player just inside every edge survives', () => {
     }
 });
 
-test('invincibility, ghosting and holes suppress collisions', () => {
+test('only wall-passing effects survive the boundary', () => {
     const wall = playerAt(1, 1); // Deep in the corner, definitely out of bounds
     assert.ok(checkCollisions(wall, ARENA.width, ARENA.height, [wall]));
 
@@ -174,8 +174,48 @@ test('invincibility, ghosting and holes suppress collisions', () => {
     assert.equal(checkCollisions(wall, ARENA.width, ARENA.height, [wall]), null);
     delete wall.activeEffects.GHOST_MODE;
 
+    // A hole is a gap in your own trail, not permission to leave the arena.
+    // Letting it through the wall carried players ~22px past the border before
+    // killing them, out in the black where nothing was drawn.
     wall.isMakingHole = true;
-    assert.equal(checkCollisions(wall, ARENA.width, ARENA.height, [wall]), null);
+    const collision = checkCollisions(wall, ARENA.width, ARENA.height, [wall]);
+    assert.ok(collision, 'a hole must not carry a player through a wall');
+    assert.equal(collision.cause, 'boundary');
+});
+
+test('a hole still protects against trails', () => {
+    const other = playerAt(300, 300, 0, 2);
+    advance(other, 60, [other]);
+    const trailPoint = other.path.find(p => p && p.x > 320)!;
+
+    const victim = playerAt(trailPoint.x, trailPoint.y);
+    assert.ok(checkCollisions(victim, ARENA.width, ARENA.height, [victim, other]), 'sanity: normally lethal');
+
+    victim.isMakingHole = true;
+    assert.equal(checkCollisions(victim, ARENA.width, ARENA.height, [victim, other]), null);
+});
+
+test('wall-passing players wrap instead of flying off into the void', () => {
+    const ghost = playerAt(-6, 300);
+    ghost.activeEffects.GHOST_MODE = performance.now() + 10_000;
+    assert.equal(wrapAroundWalls(ghost, ARENA.width, ARENA.height), true);
+    assert.ok(ghost.x > ARENA.width, `expected to reappear on the right, got x=${ghost.x}`);
+    // The trail must be broken, not dragged across the whole arena.
+    assert.equal(ghost.path[ghost.path.length - 2], null);
+
+    const below = playerAt(400, ARENA.height + 6);
+    below.activeEffects.INVINCIBLE = performance.now() + 10_000;
+    assert.equal(wrapAroundWalls(below, ARENA.width, ARENA.height), true);
+    assert.ok(below.y < 0, `expected to reappear at the top, got y=${below.y}`);
+
+    // Still inside, or without the effect: nothing happens.
+    const inside = playerAt(400, 300);
+    inside.activeEffects.GHOST_MODE = performance.now() + 10_000;
+    assert.equal(wrapAroundWalls(inside, ARENA.width, ARENA.height), false);
+
+    const ordinary = playerAt(-6, 300);
+    assert.equal(wrapAroundWalls(ordinary, ARENA.width, ARENA.height), false);
+    assert.equal(ordinary.x, -6, 'a normal player is left where they are, to die at the wall');
 });
 
 test('a trail gap (hole) is not lethal', () => {

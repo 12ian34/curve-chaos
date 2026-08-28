@@ -1,7 +1,8 @@
-import { createPlayer, updatePlayer, drawPlayer, Player, drawTrail, checkCollisions, getPlayerControls, setPlayerControl, setAllPlayerControls, NAME_LISTS, getTrailRadius, setVerboseLogging } from './player';
+import { createPlayer, updatePlayer, drawPlayer, Player, drawTrail, checkCollisions, getPlayerControls, setPlayerControl, setAllPlayerControls, NAME_LISTS, getTrailRadius, setVerboseLogging, wrapAroundWalls } from './player';
 import type { CollisionInfo } from './player';
-import { Powerup, PowerupType, drawPowerup, POWERUP_CONSTANTS } from './powerup'; // Import powerup stuff
+import { Powerup, PowerupType, PowerupKind, drawPowerup, drawKindBadge, POWERUP_CONSTANTS } from './powerup'; // Import powerup stuff
 import { loadSettings, saveSettings } from './settings'; // Import settings functions
+import { pointsForRank, sessionTargetScore, isSessionWon } from './scoring';
 
 // --- Constants for Random Start ---
 // Minimum turn radius = max_speed / turn_speed_radians_per_frame
@@ -872,6 +873,9 @@ function stepSimulation(context: CanvasRenderingContext2D, currentPlayers: Playe
     for (const player of currentPlayers) {
         // Pass keyStates to updatePlayer
         updatePlayer(player, keyStates);
+        // Ghosting / invincible players come back on the opposite side rather
+        // than disappearing off the edge of the arena.
+        wrapAroundWalls(player, arena.width, arena.height);
 
         // Check collisions only for living players
         if (player.isAlive) {
@@ -935,12 +939,12 @@ function stepSimulation(context: CanvasRenderingContext2D, currentPlayers: Playe
         const finalRanking = [...livingPlayerIds, ...eliminationOrder.slice().reverse()];
         console.log('Round end ranking (first is best):', finalRanking);
 
-        // Award Points based on Rank (3/2/1/0)
-        const pointsAwarded = [3, 2, 1, 0]; // Points for 1st, 2nd, 3rd, 4th+
+        // Award Points based on Rank: one point per opponent outlasted, so a
+        // 1v1 round is simply 1-0 (see scoring.ts).
         finalRanking.forEach((playerId, index) => {
             const player = currentPlayers.find(p => p.id === playerId);
             if (player) {
-                const points = pointsAwarded[index] ?? 0; // Get points or 0 if rank > 4
+                const points = pointsForRank(index, currentPlayers.length);
                 player.score += points;
                 console.log(`Awarded ${points} points to Player ${player.id}. New score: ${player.score}`);
             }
@@ -960,18 +964,14 @@ function stepSimulation(context: CanvasRenderingContext2D, currentPlayers: Playe
         });
         console.log('Final scores after round:', lastScores);
 
-        // --- Check for Session Win Condition --- 
+        // --- Check for Session Win Condition ---
         // Use the updated scores directly from the players array or lastScores map
         const scores = Object.values(lastScores).sort((a, b) => b - a); // Sort scores descending
         const highestScore = scores[0] ?? 0;
-        const secondHighestScore = scores[1] ?? 0; // Will be undefined if only 1 player, handle below
-        const WIN_SCORE = 30; // Target score
-        const WIN_DIFFERENCE = 2; // Required difference
 
-        // Check win condition: Need >= WIN_SCORE AND (either only 1 player OR win by >= WIN_DIFFERENCE)
-        if (highestScore >= WIN_SCORE && (scores.length < 2 || highestScore >= secondHighestScore + WIN_DIFFERENCE)) {
+        if (isSessionWon(scores, currentPlayers.length)) {
             gameState = 'SessionOver';
-            console.log(`Session Over! Player with score ${highestScore} wins the game! (Scores: ${scores.join(', ')})`);
+            console.log(`Session Over! Player with score ${highestScore} wins the game! (Target was ${sessionTargetScore(currentPlayers.length)}, scores: ${scores.join(', ')})`);
             // Draw the final frame *before* the Session Over screen
             drawRunningGameScreen(context, currentPlayers);
             // Draw Session Over screen immediately after state change
@@ -1117,6 +1117,13 @@ function drawLeaderboard(ctx: CanvasRenderingContext2D, players: Player[]) {
     const titleX_scaled = leaderboardX_scaled + leaderboardWidth_scaled / 2;
     const titleY_scaled = leaderboardY_scaled + padding_scaled;
     ctx.fillText('Scores', titleX_scaled, titleY_scaled);
+
+    // The target moves with the player count, so spell it out.
+    if (players.length > 1) {
+        ctx.fillStyle = '#9a9a9a';
+        ctx.font = `${13 * dpi}px ${defaultFont}`;
+        ctx.fillText(`first to ${sessionTargetScore(players.length)}`, titleX_scaled, titleY_scaled + titleFontSize_scaled + 2 * dpi);
+    }
 
     // Sort players by score (highest first)
     const sortedPlayers = [...players].sort((a, b) => b.score - a.score);
@@ -1466,7 +1473,39 @@ function drawGameState(context: CanvasRenderingContext2D, currentPlayers: Player
             context.fillText(button.text, button.x + button.width / 2, button.y + button.height / 2);
         }
 
-        currentY_css += modeBtnHeight_css + sectionSpacing_css; // Move down (CSS pixels)
+        currentY_css += modeBtnHeight_css + 8; // Move down (CSS pixels)
+
+        // --- 3b. Powerup Legend (Arcade only) ---
+        // Teach the pickup shapes here so nobody has to learn them mid-round.
+        if (selectedGameMode === 'Arcade') {
+            const legendY_css = currentY_css + 10;
+            const legend: { kind: PowerupKind; text: string }[] = [
+                { kind: 'good', text: 'good' },
+                { kind: 'bad', text: 'bad' },
+                { kind: 'wild', text: 'wildcard' },
+            ];
+            context.font = `${15 * dpi}px ${defaultFont}`;
+            context.textAlign = 'left';
+            context.textBaseline = 'middle';
+
+            // Measure so the row can be centred.
+            const iconRadius_css = 9;
+            const itemGap_css = 26;
+            const widths = legend.map(item => iconRadius_css * 2 + 7 + context.measureText(item.text).width / dpi);
+            const totalWidth_css = widths.reduce((a, b) => a + b, 0) + itemGap_css * (legend.length - 1);
+            let legendX_css = scaledCenterX - totalWidth_css / 2;
+
+            legend.forEach((item, i) => {
+                drawKindBadge(context, (legendX_css + iconRadius_css) * dpi, legendY_css * dpi, iconRadius_css * dpi, item.kind);
+                context.fillStyle = '#bbb';
+                context.font = `${15 * dpi}px ${defaultFont}`;
+                context.fillText(item.text, (legendX_css + iconRadius_css * 2 + 7) * dpi, legendY_css * dpi);
+                legendX_css += widths[i]! + itemGap_css;
+            });
+            currentY_css = legendY_css + 18;
+        }
+
+        currentY_css += sectionSpacing_css - 8;
 
         // --- 4. Draw Player Controls (Improved Layout & Clarity) ---
         // --- Scale Font Size & Position --- 
@@ -1894,6 +1933,7 @@ declare global {
             getDpi: () => number;
             getPlayers: () => Player[];
             getDeaths: () => DeathRecord[];
+            getPowerups: () => Powerup[];
             setDebugOverlay: (on: boolean) => void;
             start: (mode: GameMode, playerCount: number) => void;
         };
@@ -1906,6 +1946,7 @@ window.curveChaos = {
     getDpi: () => dpi,
     getPlayers: () => players,
     getDeaths: () => deathLog,
+    getPowerups: () => activePowerups,
     setDebugOverlay: (on: boolean) => {
         debugOverlay = on;
         setVerboseLogging(on);
