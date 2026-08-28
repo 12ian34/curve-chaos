@@ -647,6 +647,14 @@ function handleMouseClick(event: MouseEvent) {
 document.addEventListener('click', handleMouseClick);
 window.addEventListener('resize', resizeCanvas); // Add resize listener
 
+// --- Track the pointer so menu buttons can light up under the cursor ---
+document.addEventListener('mousemove', (event: MouseEvent) => {
+    if (!canvas) return;
+    const rect = canvas.getBoundingClientRect();
+    menuPointer = { x: (event.clientX - rect.left) * dpi, y: (event.clientY - rect.top) * dpi };
+});
+document.addEventListener('mouseleave', () => { menuPointer = null; });
+
 // --- Powerup Spawning ---
 function spawnPowerup(context: CanvasRenderingContext2D): void {
     // --- Spawn inside the same arena the players are confined to ---
@@ -1058,6 +1066,11 @@ function gameLoop(timestamp: number, context: CanvasRenderingContext2D, currentP
     // are drawn via direct calls to drawGameState() when those states are entered
     // or initially on load.
 
+    // The menu animates (drifting trails, hover states), so redraw it every frame.
+    if (gameState === 'WaitingToStart') {
+        drawGameState(context, currentPlayers);
+    }
+
     // Request the next frame
     requestAnimationFrame((ts) => gameLoop(ts, context, players));
 }
@@ -1287,10 +1300,515 @@ function drawDebugOverlay(context: CanvasRenderingContext2D, currentPlayers: Pla
 }
 
 // --- Draw Game State Function ---
+// ============================================================================
+// Main menu rendering. Everything below is laid out in CSS pixels and scaled
+// by `dpi` at draw time, so the same numbers work on any display.
+// ============================================================================
+
+// Pointer position in *scaled* canvas coordinates, so hover can be tested
+// against the same rectangles the click handler uses. Null until the mouse moves.
+let menuPointer: { x: number; y: number } | null = null;
+
+const MENU_PLAYER_COLORS = ['#ff4d4d', '#4dff4d', '#ff4dff', '#4dffff'];
+
+/** Turns a raw key name into something that fits on a keycap. */
+function keyCapLabel(key: string): string {
+    const glyphs: { [k: string]: string } = {
+        arrowleft: '←', arrowright: '→', arrowup: '↑', arrowdown: '↓',
+        ' ': 'SPACE', space: 'SPACE', escape: 'ESC', enter: '⏎', tab: 'TAB',
+        shift: '⇧', control: 'CTRL', alt: 'ALT', meta: '⌘', backspace: '⌫',
+    };
+    const lower = key.toLowerCase();
+    return glyphs[lower] ?? key.toUpperCase();
+}
+
+function pointerInside(x: number, y: number, w: number, h: number): boolean {
+    if (!menuPointer) return false;
+    return menuPointer.x >= x && menuPointer.x <= x + w && menuPointer.y >= y && menuPointer.y <= y + h;
+}
+
+/** Rounded rect fill + stroke in one go, with an optional glow. */
+function drawPanel(
+    ctx: CanvasRenderingContext2D,
+    x: number, y: number, w: number, h: number, r: number,
+    fill: string | CanvasGradient | null,
+    stroke: string | null,
+    lineWidth = 1,
+    glow?: { color: string; blur: number },
+) {
+    ctx.save();
+    if (fill) {
+        if (glow) { ctx.shadowColor = glow.color; ctx.shadowBlur = glow.blur; }
+        ctx.fillStyle = fill;
+        drawRoundedRect(ctx, x, y, w, h, r);
+        ctx.fill();
+        ctx.shadowBlur = 0;
+    }
+    if (stroke) {
+        ctx.strokeStyle = stroke;
+        ctx.lineWidth = lineWidth;
+        drawRoundedRect(ctx, x + lineWidth / 2, y + lineWidth / 2, w - lineWidth, h - lineWidth, Math.max(0, r - lineWidth / 2));
+        ctx.stroke();
+    }
+    ctx.restore();
+}
+
+/** Sets ctx.letterSpacing where the browser supports it. */
+function setLetterSpacing(ctx: CanvasRenderingContext2D, value: string) {
+    (ctx as unknown as { letterSpacing: string }).letterSpacing = value;
+}
+
+/** The drifting neon curves behind the menu — a calm echo of the game itself. */
+function drawMenuBackdrop(ctx: CanvasRenderingContext2D, w: number, h: number, t: number) {
+    const W = w * dpi;
+    const H = h * dpi;
+
+    ctx.clearRect(0, 0, W, H);
+    const bg = ctx.createLinearGradient(0, 0, 0, H);
+    bg.addColorStop(0, '#150a26');
+    bg.addColorStop(0.55, '#0c0718');
+    bg.addColorStop(1, '#050409');
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, W, H);
+
+    // Two soft colour washes so the background isn't flat.
+    const washes: { x: number; y: number; r: number; color: string }[] = [
+        { x: W * 0.2, y: H * 0.12, r: Math.max(W, H) * 0.55, color: 'rgba(150, 60, 255, 0.20)' },
+        { x: W * 0.85, y: H * 0.9, r: Math.max(W, H) * 0.5, color: 'rgba(0, 200, 255, 0.14)' },
+    ];
+    for (const wash of washes) {
+        const g = ctx.createRadialGradient(wash.x, wash.y, 0, wash.x, wash.y, wash.r);
+        g.addColorStop(0, wash.color);
+        g.addColorStop(1, 'rgba(0,0,0,0)');
+        ctx.fillStyle = g;
+        ctx.fillRect(0, 0, W, H);
+    }
+
+    // Slowly drifting trails, one per player colour.
+    ctx.save();
+    ctx.lineCap = 'round';
+    MENU_PLAYER_COLORS.forEach((color, i) => {
+        const phase = t * 0.00006 * (1 + i * 0.35) + i * 1.9;
+        const amp = H * (0.10 + i * 0.03);
+        const baseY = H * (0.2 + i * 0.2);
+        ctx.beginPath();
+        for (let px = -20; px <= W + 20; px += Math.max(8, W / 90)) {
+            const k = px / W;
+            const y = baseY
+                + Math.sin(k * 3.1 + phase) * amp
+                + Math.sin(k * 7.3 - phase * 1.7) * amp * 0.3;
+            if (px <= -20) ctx.moveTo(px, y); else ctx.lineTo(px, y);
+        }
+        ctx.globalAlpha = 0.16;
+        ctx.strokeStyle = color;
+        ctx.shadowColor = color;
+        ctx.shadowBlur = 18 * dpi;
+        ctx.lineWidth = 2.5 * dpi;
+        ctx.stroke();
+    });
+    ctx.restore();
+
+    // Vignette to push the edges back and keep focus on the panel.
+    const vig = ctx.createRadialGradient(W / 2, H / 2, Math.min(W, H) * 0.25, W / 2, H / 2, Math.max(W, H) * 0.75);
+    vig.addColorStop(0, 'rgba(0,0,0,0)');
+    vig.addColorStop(1, 'rgba(0,0,0,0.75)');
+    ctx.fillStyle = vig;
+    ctx.fillRect(0, 0, W, H);
+}
+
+function drawMenuScreen(
+    context: CanvasRenderingContext2D,
+    currentControls: { [id: number]: { left: string; right: string } },
+    font: string,
+) {
+    const w = context.canvas.clientWidth;
+    const h = context.canvas.clientHeight;
+    const cx = w / 2;
+    const t = performance.now();
+
+    modeButtons = [];
+    keyBindButtons = [];
+    playerCountButtons = [];
+
+    drawMenuBackdrop(context, w, h, t);
+
+    // --- Vertical budget: shrink everything uniformly on short windows ---
+    const rows = selectedPlayerCount;
+    const legendBlock = selectedGameMode === 'Arcade' ? 34 : 0;
+    const naturalHeight = 110 /* title + subtitle */ + 70 /* stepper */ + 98 /* modes */ + legendBlock
+        + 24 /* controls header */ + rows * 46 + 56 /* prompt + padding */;
+    const u = Math.min(1, Math.max(0.55, (h - 32) / naturalHeight), w / 560);
+
+    // The controls block lines up with the pair of mode cards above it.
+    const panelW = 442 * u;
+    const panelX = cx - panelW / 2;
+    const padX = 16 * u;
+
+    const contentH = naturalHeight * u;
+    let y = Math.max(20 * u, (h - contentH) / 2); // running cursor, CSS pixels
+
+    // ---------------------------------------------------------------- Title
+    const titleSize = 54 * u;
+    context.save();
+    context.textAlign = 'center';
+    context.textBaseline = 'middle';
+    context.font = `bold ${titleSize * dpi}px ${font}`;
+    setLetterSpacing(context, `${2 * u * dpi}px`);
+    const titleY = y + titleSize * 0.62;
+    const titleGrad = context.createLinearGradient((cx - 220 * u) * dpi, 0, (cx + 220 * u) * dpi, 0);
+    titleGrad.addColorStop(0, '#ff6ec7');
+    titleGrad.addColorStop(0.5, '#ffffff');
+    titleGrad.addColorStop(1, '#5ad1ff');
+    context.shadowColor = 'rgba(255, 110, 199, 0.55)';
+    context.shadowBlur = 28 * u * dpi;
+    context.fillStyle = titleGrad;
+    context.fillText('CURVE CHAOS', cx * dpi, titleY * dpi);
+    context.shadowBlur = 0;
+    setLetterSpacing(context, '0px');
+    context.restore();
+    y = titleY + titleSize * 0.55 + 16 * u;
+
+    // Subtitle
+    context.save();
+    context.textAlign = 'center';
+    context.textBaseline = 'middle';
+    context.font = `${13 * u * dpi}px ${font}`;
+    setLetterSpacing(context, `${4 * u * dpi}px`);
+    context.fillStyle = 'rgba(255,255,255,0.42)';
+    context.fillText('S E L E C T   G A M E   M O D E', cx * dpi, y * dpi);
+    setLetterSpacing(context, '0px');
+    context.restore();
+    y += 30 * u;
+
+    // ------------------------------------------------------- Player stepper
+    const stepH = 44 * u;
+    const stepW = 250 * u;
+    const stepX = cx - stepW / 2;
+    const stepY = y;
+    drawPanel(context, stepX * dpi, stepY * dpi, stepW * dpi, stepH * dpi, (stepH / 2) * dpi,
+        'rgba(255,255,255,0.05)', 'rgba(255,255,255,0.12)', 1 * dpi);
+
+    const circleR = 15 * u;
+    const stepButtons: { action: 'decrease' | 'increase'; cx: number; label: string; enabled: boolean }[] = [
+        { action: 'decrease', cx: stepX + 6 * u + circleR, label: '−', enabled: selectedPlayerCount > 1 },
+        { action: 'increase', cx: stepX + stepW - 6 * u - circleR, label: '+', enabled: selectedPlayerCount < 4 },
+    ];
+    for (const btn of stepButtons) {
+        const bx = (btn.cx - circleR) * dpi;
+        const by = (stepY + stepH / 2 - circleR) * dpi;
+        const size = circleR * 2 * dpi;
+        const hover = btn.enabled && pointerInside(bx, by, size, size);
+        drawPanel(context, bx, by, size, size, circleR * dpi,
+            hover ? 'rgba(255,255,255,0.22)' : 'rgba(255,255,255,0.09)',
+            hover ? 'rgba(255,255,255,0.5)' : 'rgba(255,255,255,0.16)', 1 * dpi);
+        context.save();
+        context.textAlign = 'center';
+        context.textBaseline = 'middle';
+        context.font = `bold ${20 * u * dpi}px ${font}`;
+        context.fillStyle = btn.enabled ? (hover ? '#ffffff' : 'rgba(255,255,255,0.8)') : 'rgba(255,255,255,0.25)';
+        context.fillText(btn.label, btn.cx * dpi, (stepY + stepH / 2 + 1 * u) * dpi);
+        context.restore();
+        playerCountButtons.push({ x: bx, y: by, width: size, height: size, action: btn.action, text: btn.label });
+    }
+
+    context.save();
+    context.textAlign = 'center';
+    context.textBaseline = 'middle';
+    context.font = `bold ${19 * u * dpi}px ${font}`;
+    context.fillStyle = '#ffffff';
+    const countText = `${selectedPlayerCount}`;
+    const labelText = selectedPlayerCount === 1 ? ' PLAYER' : ' PLAYERS';
+    context.font = `bold ${19 * u * dpi}px ${font}`;
+    const countW = context.measureText(countText).width;
+    context.font = `${13 * u * dpi}px ${font}`;
+    setLetterSpacing(context, `${2 * u * dpi}px`);
+    const labelW = context.measureText(labelText).width;
+    setLetterSpacing(context, '0px');
+    const groupStart = cx * dpi - (countW + labelW) / 2;
+    context.textAlign = 'left';
+    context.font = `bold ${19 * u * dpi}px ${font}`;
+    context.fillStyle = '#ffffff';
+    context.fillText(countText, groupStart, (stepY + stepH / 2) * dpi);
+    context.font = `${13 * u * dpi}px ${font}`;
+    setLetterSpacing(context, `${2 * u * dpi}px`);
+    context.fillStyle = 'rgba(255,255,255,0.5)';
+    context.fillText(labelText, groupStart + countW, (stepY + stepH / 2 + 1 * u) * dpi);
+    setLetterSpacing(context, '0px');
+    context.restore();
+
+    y += stepH + 26 * u;
+
+    // ---------------------------------------------------------- Mode cards
+    const cardW = 210 * u;
+    const cardH = 78 * u;
+    const cardGap = 22 * u;
+    const cardsX = cx - (cardW * 2 + cardGap) / 2;
+    const cardY = y;
+    const cardR = 18 * u;
+
+    const modeCards = [
+        { mode: 'Classic' as GameMode, icon: '🏛️', title: 'CLASSIC', sub: 'pure lines, no mercy', accent: '#5ad1ff' },
+        { mode: 'Arcade' as GameMode, icon: '👾', title: 'ARCADE', sub: 'powerups & chaos', accent: '#ff6ec7' },
+    ];
+
+    modeCards.forEach((card, i) => {
+        const x = cardsX + i * (cardW + cardGap);
+        const sx = x * dpi, sy = cardY * dpi, sw = cardW * dpi, sh = cardH * dpi;
+        const selected = selectedGameMode === card.mode;
+        const hover = pointerInside(sx, sy, sw, sh);
+
+        const grad = context.createLinearGradient(sx, sy, sx, sy + sh);
+        if (selected) {
+            grad.addColorStop(0, hexToRgba(card.accent, 0.34));
+            grad.addColorStop(1, hexToRgba(card.accent, 0.10));
+        } else if (hover) {
+            grad.addColorStop(0, 'rgba(255,255,255,0.12)');
+            grad.addColorStop(1, 'rgba(255,255,255,0.05)');
+        } else {
+            grad.addColorStop(0, 'rgba(255,255,255,0.07)');
+            grad.addColorStop(1, 'rgba(255,255,255,0.03)');
+        }
+        drawPanel(context, sx, sy, sw, sh, cardR, grad,
+            selected ? card.accent : (hover ? 'rgba(255,255,255,0.32)' : 'rgba(255,255,255,0.12)'),
+            (selected ? 2 : 1) * dpi,
+            selected ? { color: hexToRgba(card.accent, 0.55), blur: 26 * u * dpi } : undefined);
+
+        // Icon
+        context.save();
+        context.textAlign = 'left';
+        context.textBaseline = 'middle';
+        context.font = `${26 * u * dpi}px ${font}`;
+        context.globalAlpha = selected ? 1 : 0.75;
+        context.fillText(card.icon, sx + 20 * u * dpi, sy + sh / 2);
+        context.globalAlpha = 1;
+
+        const textX = sx + 60 * u * dpi;
+        context.font = `bold ${21 * u * dpi}px ${font}`;
+        setLetterSpacing(context, `${1 * u * dpi}px`);
+        context.fillStyle = selected ? '#ffffff' : 'rgba(255,255,255,0.78)';
+        context.fillText(card.title, textX, sy + sh / 2 - 11 * u * dpi);
+        setLetterSpacing(context, '0px');
+        context.font = `${12 * u * dpi}px ${font}`;
+        context.fillStyle = selected ? hexToRgba(card.accent, 0.95) : 'rgba(255,255,255,0.38)';
+        context.fillText(card.sub, textX, sy + sh / 2 + 12 * u * dpi);
+        context.restore();
+
+        modeButtons.push({ x: sx, y: sy, width: sw, height: sh, text: card.title, mode: card.mode, radius: cardR });
+    });
+
+    y += cardH + 20 * u;
+
+    // ------------------------------------------- Powerup legend (Arcade only)
+    if (selectedGameMode === 'Arcade') {
+        const legend: { kind: PowerupKind; text: string }[] = [
+            { kind: 'good', text: 'helps you' },
+            { kind: 'bad', text: 'hurts you' },
+            { kind: 'wild', text: 'wildcard' },
+        ];
+        const iconR = 8 * u;
+        const gap = 24 * u;
+        context.save();
+        context.font = `${13 * u * dpi}px ${font}`;
+        context.textAlign = 'left';
+        context.textBaseline = 'middle';
+        const widths = legend.map(item => iconR * 2 + 7 * u + context.measureText(item.text).width / dpi);
+        const total = widths.reduce((a, b) => a + b, 0) + gap * (legend.length - 1);
+        let lx = cx - total / 2;
+        for (let i = 0; i < legend.length; i++) {
+            const item = legend[i]!;
+            drawKindBadge(context, (lx + iconR) * dpi, y * dpi, iconR * dpi, item.kind);
+            context.fillStyle = 'rgba(255,255,255,0.45)';
+            context.fillText(item.text, (lx + iconR * 2 + 7 * u) * dpi, y * dpi);
+            lx += widths[i]! + gap;
+        }
+        context.restore();
+        y += 28 * u;
+    }
+
+    // ------------------------------------------------------------- Controls
+    context.save();
+    context.textAlign = 'left';
+    context.textBaseline = 'middle';
+    context.font = `${11 * u * dpi}px ${font}`;
+    setLetterSpacing(context, `${3 * u * dpi}px`);
+    context.fillStyle = 'rgba(255,255,255,0.35)';
+    context.fillText('CONTROLS', (panelX + padX) * dpi, y * dpi);
+    setLetterSpacing(context, '0px');
+    context.restore();
+
+    // Hairline to the right of the label.
+    context.save();
+    context.strokeStyle = 'rgba(255,255,255,0.10)';
+    context.lineWidth = 1 * dpi;
+    context.beginPath();
+    context.moveTo((panelX + padX + 78 * u) * dpi, y * dpi);
+    context.lineTo((panelX + panelW - padX) * dpi, y * dpi);
+    context.stroke();
+    context.restore();
+
+    y += 24 * u;
+
+    const rowH = 40 * u;
+    const rowGap = 6 * u;
+    const capH = 30 * u;
+    const capR = 8 * u;
+    const capFont = `bold ${14 * u * dpi}px ${font}`;
+
+    for (let i = 1; i <= selectedPlayerCount; i++) {
+        const control = currentControls[i];
+        if (!control) continue;
+        const rowY = y + (i - 1) * (rowH + rowGap);
+        const rowMidY = rowY + rowH / 2;
+        const color = MENU_PLAYER_COLORS[i - 1] || '#ffffff';
+
+        drawPanel(context, panelX * dpi, rowY * dpi,
+            panelW * dpi, rowH * dpi, 12 * u * dpi,
+            'rgba(255,255,255,0.035)', 'rgba(255,255,255,0.07)', 1 * dpi);
+
+        // Colour chip with a matching glow.
+        context.save();
+        context.fillStyle = color;
+        context.shadowColor = color;
+        context.shadowBlur = 12 * u * dpi;
+        const chipW = 5 * u, chipH = 18 * u;
+        drawRoundedRect(context, (panelX + padX) * dpi, (rowMidY - chipH / 2) * dpi, chipW * dpi, chipH * dpi, (chipW / 2) * dpi);
+        context.fill();
+        context.restore();
+
+        // Name
+        context.save();
+        context.textAlign = 'left';
+        context.textBaseline = 'middle';
+        context.font = `${16 * u * dpi}px ${font}`;
+        context.fillStyle = 'rgba(255,255,255,0.86)';
+        context.fillText(playerNames[i] || `Player ${i}`, (panelX + padX + 16 * u) * dpi, rowMidY * dpi, 150 * u * dpi);
+        context.restore();
+
+        // Keycaps, right-aligned as one group: ◀ [key]   [key] ▶
+        context.font = capFont;
+        const leftWaiting = waitingForKeyBinding?.playerId === i && waitingForKeyBinding?.direction === 'left';
+        const rightWaiting = waitingForKeyBinding?.playerId === i && waitingForKeyBinding?.direction === 'right';
+        const leftText = leftWaiting ? '…' : keyCapLabel(control.left);
+        const rightText = rightWaiting ? '…' : keyCapLabel(control.right);
+        const capW = (text: string) => Math.max(48 * u, context.measureText(text).width / dpi + 22 * u);
+        const leftW = capW(leftText);
+        const rightW = capW(rightText);
+        const arrowW = 16 * u;
+        const innerGap = 8 * u;
+        const groupW = arrowW + innerGap + leftW + 12 * u + rightW + innerGap + arrowW;
+        let capX = panelX + panelW - padX - groupW;
+
+        const drawArrow = (centerX: number, dir: -1 | 1) => {
+            context.save();
+            context.fillStyle = 'rgba(255,255,255,0.28)';
+            context.beginPath();
+            const size = 5 * u * dpi;
+            const x0 = centerX * dpi;
+            const y0 = rowMidY * dpi;
+            context.moveTo(x0 + dir * size, y0);
+            context.lineTo(x0 - dir * size, y0 - size);
+            context.lineTo(x0 - dir * size, y0 + size);
+            context.closePath();
+            context.fill();
+            context.restore();
+        };
+
+        const drawCap = (x: number, width: number, text: string, waiting: boolean, direction: 'left' | 'right') => {
+            const sx = x * dpi, sy = (rowMidY - capH / 2) * dpi, sw = width * dpi, sh = capH * dpi;
+            const hover = pointerInside(sx, sy, sw, sh);
+            const grad = context.createLinearGradient(sx, sy, sx, sy + sh);
+            if (waiting) {
+                grad.addColorStop(0, 'rgba(255, 205, 90, 0.45)');
+                grad.addColorStop(1, 'rgba(255, 170, 40, 0.22)');
+            } else if (hover) {
+                grad.addColorStop(0, hexToRgba(color, 0.30));
+                grad.addColorStop(1, hexToRgba(color, 0.12));
+            } else {
+                grad.addColorStop(0, 'rgba(255,255,255,0.13)');
+                grad.addColorStop(1, 'rgba(255,255,255,0.05)');
+            }
+            drawPanel(context, sx, sy, sw, sh, capR * dpi, grad,
+                waiting ? 'rgba(255, 205, 90, 0.9)' : (hover ? hexToRgba(color, 0.8) : 'rgba(255,255,255,0.18)'),
+                1 * dpi,
+                waiting ? { color: 'rgba(255,190,60,0.5)', blur: 16 * u * dpi } : undefined);
+
+            context.save();
+            context.textAlign = 'center';
+            context.textBaseline = 'middle';
+            context.font = capFont;
+            context.fillStyle = waiting ? '#ffe9b0' : '#ffffff';
+            context.fillText(text, sx + sw / 2, rowMidY * dpi);
+            context.restore();
+
+            keyBindButtons.push({ x: sx, y: sy, width: sw, height: sh, playerId: i, direction });
+        };
+
+        drawArrow(capX + arrowW / 2, -1);
+        capX += arrowW + innerGap;
+        drawCap(capX, leftW, leftText, leftWaiting, 'left');
+        capX += leftW + 12 * u;
+        drawCap(capX, rightW, rightText, rightWaiting, 'right');
+        capX += rightW + innerGap;
+        drawArrow(capX + arrowW / 2, 1);
+    }
+
+    y += selectedPlayerCount * (rowH + rowGap) + 20 * u;
+
+    // --------------------------------------------------------------- Prompt
+    const promptY = Math.min(Math.max(y + 16 * u, y), h - 34 * u);
+    context.save();
+    context.textAlign = 'center';
+    context.textBaseline = 'middle';
+    if (waitingForKeyBinding) {
+        context.font = `${16 * u * dpi}px ${font}`;
+        context.fillStyle = '#ffd88a';
+        const name = playerNames[waitingForKeyBinding.playerId] || `Player ${waitingForKeyBinding.playerId}`;
+        context.fillText(`press a key for ${name} ${waitingForKeyBinding.direction}  ·  esc to cancel`, cx * dpi, promptY * dpi);
+    } else if (selectedGameMode) {
+        const pulse = 0.62 + 0.38 * (0.5 + 0.5 * Math.sin(t * 0.0025));
+        context.font = `bold ${15 * u * dpi}px ${font}`;
+        setLetterSpacing(context, `${4 * u * dpi}px`);
+        context.globalAlpha = pulse;
+        context.fillStyle = '#ffffff';
+        context.shadowColor = 'rgba(255,255,255,0.45)';
+        context.shadowBlur = 14 * u * dpi;
+        context.fillText('PRESS SPACE TO START', cx * dpi, promptY * dpi);
+        setLetterSpacing(context, '0px');
+    } else {
+        context.font = `${14 * u * dpi}px ${font}`;
+        setLetterSpacing(context, `${2 * u * dpi}px`);
+        context.fillStyle = 'rgba(255,255,255,0.34)';
+        context.fillText('pick a mode above', cx * dpi, promptY * dpi);
+        setLetterSpacing(context, '0px');
+    }
+    context.restore();
+
+    // Pointer feedback: anything clickable turns the cursor into a hand.
+    if (canvas) {
+        const overSomething = [...modeButtons, ...keyBindButtons, ...playerCountButtons]
+            .some(b => pointerInside(b.x, b.y, b.width, b.height));
+        canvas.style.cursor = overSomething ? 'pointer' : 'default';
+    }
+
+    context.textAlign = 'left';
+    context.textBaseline = 'alphabetic';
+    context.lineWidth = 1 * dpi;
+}
+
+/** #rrggbb -> rgba() with the given alpha. */
+function hexToRgba(hex: string, alpha: number): string {
+    const clean = hex.replace('#', '');
+    const full = clean.length === 3 ? clean.split('').map(c => c + c).join('') : clean;
+    const r = parseInt(full.slice(0, 2), 16);
+    const g = parseInt(full.slice(2, 4), 16);
+    const b = parseInt(full.slice(4, 6), 16);
+    return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+}
+
+
 function drawGameState(context: CanvasRenderingContext2D, currentPlayers: Player[] | null) {
     // --- Use client dimensions for CSS layout, but scale drawing by DPI --- 
-    const displayWidth = context.canvas.clientWidth; // CSS width
-    const displayHeight = context.canvas.clientHeight; // CSS height
+    // const displayWidth / displayHeight: each state block reads them itself now
     // const canvasWidth = context.canvas.width; // Internal width (displayWidth * dpi)
     // const canvasHeight = context.canvas.height; // Internal height (displayHeight * dpi)
 
@@ -1317,390 +1835,7 @@ function drawGameState(context: CanvasRenderingContext2D, currentPlayers: Player
     // if (gameState !== 'Running' && gameState !== 'Paused') { ... clearRect and fillRect logic removed ... }
 
     if (gameState === 'WaitingToStart') {
-        // --- Need to draw the background explicitly for the main menu --- 
-        // const displayWidth = context.canvas.clientWidth; // Already defined above
-        // const displayHeight = context.canvas.clientHeight; // Already defined above
-        context.clearRect(0, 0, displayWidth * dpi, displayHeight * dpi); // Clear first
-        const bgGradient = context.createLinearGradient(0, 0, 0, displayHeight * dpi); 
-        bgGradient.addColorStop(0, '#1a0a2a');
-        bgGradient.addColorStop(1, '#0a0a0a');
-        context.fillStyle = bgGradient;
-        context.fillRect(0, 0, displayWidth * dpi, displayHeight * dpi); 
-        // --- End Background Drawing for Main Menu ---
-        
-        context.fillStyle = '#eee'; // Brighter text
-        // --- Scale Font Size --- 
-        context.font = `bold ${48 * dpi}px ${defaultFont}`; 
-        
-        const scaledCenterX = displayWidth / 2; // Center based on CSS pixels
-        const scaledCenterY = displayHeight / 2; // Center based on CSS pixels
-
-        // --- Layout Constants (CSS Pixels) ---
-        const sectionSpacing_css = 50; 
-        let currentY_css = scaledCenterY - displayHeight * 0.35; 
-        if (currentY_css < 60) currentY_css = 60; 
-
-        // --- 1. Title ---
-        // --- Scale coordinates and font size --- 
-        context.fillText('Select Game Mode', scaledCenterX * dpi, currentY_css * dpi);
-        currentY_css += 70; // Space after title (CSS pixels)
-
-        // --- 2. Draw Player Count Selection (Improved Layout) ---
-        // --- Define dimensions in CSS pixels, scale when drawing --- 
-        const pcBtnWidth_css = 45;
-        const pcBtnHeight_css = 35;
-        const pcBtnRadius_css = 8;
-        const pcTextWidth_css = 160; 
-        const pcSpacing_css = 15; 
-        const pcTotalWidth_css = pcBtnWidth_css * 2 + pcTextWidth_css + pcSpacing_css * 2;
-        const pcStartX_css = scaledCenterX - pcTotalWidth_css / 2;
-        const playerCountY_css = currentY_css; 
-
-        // --- Scale Font Size --- 
-        context.font = `bold ${24 * dpi}px ${defaultFont}`;
-        context.textAlign = 'center';
-        context.textBaseline = 'middle';
-
-        // Decrease Button
-        // --- Scale gradient coords, draw coords, dimensions, radius --- 
-        const pcBtnX_scaled = pcStartX_css * dpi;
-        const pcBtnY_scaled = (playerCountY_css - pcBtnHeight_css / 2) * dpi;
-        const pcBtnWidth_scaled = pcBtnWidth_css * dpi;
-        const pcBtnHeight_scaled = pcBtnHeight_css * dpi;
-        const pcBtnRadius_scaled = pcBtnRadius_css * dpi;
-
-        const btnGradientMinus = context.createLinearGradient(pcBtnX_scaled, pcBtnY_scaled, pcBtnX_scaled, pcBtnY_scaled + pcBtnHeight_scaled);
-        btnGradientMinus.addColorStop(0, '#5a5a5a'); btnGradientMinus.addColorStop(1, '#444444');
-        context.fillStyle = btnGradientMinus;
-        drawRoundedRect(context, pcBtnX_scaled, pcBtnY_scaled, pcBtnWidth_scaled, pcBtnHeight_scaled, pcBtnRadius_scaled);
-        context.fill();
-        context.fillStyle = 'white';
-        context.strokeStyle = '#777';
-        // --- Scale Line Width --- 
-        context.lineWidth = 1 * dpi;
-        drawRoundedRect(context, pcBtnX_scaled, pcBtnY_scaled, pcBtnWidth_scaled, pcBtnHeight_scaled, pcBtnRadius_scaled);
-        context.stroke();
-        // --- Scale Text Position --- 
-        context.fillText('-', pcStartX_css * dpi + pcBtnWidth_scaled / 2, playerCountY_css * dpi);
-        // --- Store SCALED button coordinates/dimensions --- 
-        playerCountButtons.push({ x: pcBtnX_scaled, y: pcBtnY_scaled, width: pcBtnWidth_scaled, height: pcBtnHeight_scaled, action: 'decrease', text: '-' });
-        
-        // Player Count Text
-        context.fillStyle = '#ddd';
-        // --- Scale Font Size & Position --- 
-        context.font = ` ${22 * dpi}px ${defaultFont}`; 
-        context.fillText(`Players: ${selectedPlayerCount}`, (pcStartX_css + pcBtnWidth_css + pcSpacing_css + pcTextWidth_css / 2) * dpi, playerCountY_css * dpi);
-        
-        // Increase Button
-        // --- Calculate & Scale coords, dimensions, radius --- 
-        const increaseBtnX_css = pcStartX_css + pcBtnWidth_css + pcSpacing_css + pcTextWidth_css + pcSpacing_css;
-        const increaseBtnX_scaled = increaseBtnX_css * dpi;
-        // pcBtnY_scaled, pcBtnWidth_scaled, pcBtnHeight_scaled, pcBtnRadius_scaled are the same
-
-        const btnGradientPlus = context.createLinearGradient(increaseBtnX_scaled, pcBtnY_scaled, increaseBtnX_scaled, pcBtnY_scaled + pcBtnHeight_scaled);
-        btnGradientPlus.addColorStop(0, '#5a5a5a'); btnGradientPlus.addColorStop(1, '#444444');
-        context.fillStyle = btnGradientPlus;
-        drawRoundedRect(context, increaseBtnX_scaled, pcBtnY_scaled, pcBtnWidth_scaled, pcBtnHeight_scaled, pcBtnRadius_scaled);
-        context.fill();
-        context.fillStyle = 'white';
-        context.strokeStyle = '#777';
-        // --- Scale Line Width --- 
-        context.lineWidth = 1 * dpi;
-        drawRoundedRect(context, increaseBtnX_scaled, pcBtnY_scaled, pcBtnWidth_scaled, pcBtnHeight_scaled, pcBtnRadius_scaled);
-        context.stroke();
-        // --- Scale Font Size & Position --- 
-        context.font = `bold ${24 * dpi}px ${defaultFont}`; 
-        context.fillText('+', increaseBtnX_scaled + pcBtnWidth_scaled / 2, playerCountY_css * dpi);
-         // --- Store SCALED button coordinates/dimensions --- 
-        playerCountButtons.push({ x: increaseBtnX_scaled, y: pcBtnY_scaled, width: pcBtnWidth_scaled, height: pcBtnHeight_scaled, action: 'increase', text: '+' });
-
-        currentY_css += pcBtnHeight_css / 2 + sectionSpacing_css; // Move down (CSS pixels)
-
-        // --- 3. Draw Mode Buttons ---
-        // --- Define dimensions in CSS pixels, scale when drawing --- 
-        const modeBtnWidth_css = 180;
-        const modeBtnHeight_css = 60;
-        const modeBtnRadius_css = 15;
-        const modeSpacing_css = 40;
-        const modeTotalWidth_css = modeBtnWidth_css * 2 + modeSpacing_css;
-        const modeStartX_css = scaledCenterX - modeTotalWidth_css / 2;
-        const modeBtnY_css = currentY_css;
-
-        // --- Calculate scaled values --- 
-        const modeBtnWidth_scaled = modeBtnWidth_css * dpi;
-        const modeBtnHeight_scaled = modeBtnHeight_css * dpi;
-        const modeBtnRadius_scaled = modeBtnRadius_css * dpi;
-        const modeSpacing_scaled = modeSpacing_css * dpi;
-        const modeStartX_scaled = modeStartX_css * dpi;
-        const modeBtnY_scaled = modeBtnY_css * dpi;
-
-        // --- Define buttons with SCALED coordinates/dimensions --- 
-        modeButtons = [
-            { x: modeStartX_scaled, y: modeBtnY_scaled, width: modeBtnWidth_scaled, height: modeBtnHeight_scaled, text: '🏛️ Classic', mode: 'Classic' as GameMode, radius: modeBtnRadius_scaled },
-            { x: modeStartX_scaled + modeBtnWidth_scaled + modeSpacing_scaled, y: modeBtnY_scaled, width: modeBtnWidth_scaled, height: modeBtnHeight_scaled, text: '👾 Arcade', mode: 'Arcade' as GameMode, radius: modeBtnRadius_scaled },
-        ];
-
-        for (const button of modeButtons) {
-            const isSelected = selectedGameMode === button.mode;
-            // Background Gradient (use scaled coords/dimensions)
-            const btnGradient = context.createLinearGradient(button.x, button.y, button.x, button.y + button.height);
-            if (isSelected) {
-                btnGradient.addColorStop(0, '#008800'); 
-                btnGradient.addColorStop(1, '#005500'); 
-            } else {
-                btnGradient.addColorStop(0, '#5a5a5a');
-                btnGradient.addColorStop(1, '#444444'); 
-            }
-            context.fillStyle = btnGradient;
-            // --- Use scaled values from button object --- 
-            drawRoundedRect(context, button.x, button.y, button.width, button.height, button.radius);
-            context.fill();
-
-            // Border
-            context.strokeStyle = isSelected ? '#44ff44' : '#777'; 
-            // --- Scale Line Width --- 
-            context.lineWidth = (isSelected ? 2 : 1) * dpi; 
-            drawRoundedRect(context, button.x, button.y, button.width, button.height, button.radius);
-            context.stroke();
-            context.lineWidth = 1 * dpi; // Reset line width
-
-            // Text
-            context.fillStyle = isSelected ? 'white' : '#ccc';
-            // --- Scale Font Size & Position --- 
-            context.font = `bold ${24 * dpi}px ${defaultFont}`; 
-            context.textAlign = 'center';
-            context.textBaseline = 'middle';
-            context.fillText(button.text, button.x + button.width / 2, button.y + button.height / 2);
-        }
-
-        currentY_css += modeBtnHeight_css + 8; // Move down (CSS pixels)
-
-        // --- 3b. Powerup Legend (Arcade only) ---
-        // Teach the pickup shapes here so nobody has to learn them mid-round.
-        if (selectedGameMode === 'Arcade') {
-            const legendY_css = currentY_css + 10;
-            const legend: { kind: PowerupKind; text: string }[] = [
-                { kind: 'good', text: 'good' },
-                { kind: 'bad', text: 'bad' },
-                { kind: 'wild', text: 'wildcard' },
-            ];
-            context.font = `${15 * dpi}px ${defaultFont}`;
-            context.textAlign = 'left';
-            context.textBaseline = 'middle';
-
-            // Measure so the row can be centred.
-            const iconRadius_css = 9;
-            const itemGap_css = 26;
-            const widths = legend.map(item => iconRadius_css * 2 + 7 + context.measureText(item.text).width / dpi);
-            const totalWidth_css = widths.reduce((a, b) => a + b, 0) + itemGap_css * (legend.length - 1);
-            let legendX_css = scaledCenterX - totalWidth_css / 2;
-
-            legend.forEach((item, i) => {
-                drawKindBadge(context, (legendX_css + iconRadius_css) * dpi, legendY_css * dpi, iconRadius_css * dpi, item.kind);
-                context.fillStyle = '#bbb';
-                context.font = `${15 * dpi}px ${defaultFont}`;
-                context.fillText(item.text, (legendX_css + iconRadius_css * 2 + 7) * dpi, legendY_css * dpi);
-                legendX_css += widths[i]! + itemGap_css;
-            });
-            currentY_css = legendY_css + 18;
-        }
-
-        currentY_css += sectionSpacing_css - 8;
-
-        // --- 4. Draw Player Controls (Improved Layout & Clarity) ---
-        // --- Scale Font Size & Position --- 
-        context.font = `bold ${26 * dpi}px ${defaultFont}`; 
-        context.fillStyle = '#eee';
-        context.textAlign = 'left'; // Align section title left
-        const controlBoxWidth_css = 600; // Keep this width for now, seems sufficient
-        const controlBoxStartX_css = scaledCenterX - controlBoxWidth_css / 2;
-        const controlsTitleY_css = currentY_css;
-        
-        context.fillText('Player Controls', controlBoxStartX_css * dpi, controlsTitleY_css * dpi);
-        
-        // --- Define layout values in CSS pixels ---
-        const controlsStartY_css = controlsTitleY_css + 45;
-        const lineHeight_css = 50;
-        const playerColors = ['#ff4d4d', '#4dff4d', '#ff4dff', '#4dffff'];
-        const columnPadding_css = 20; // Increased padding slightly
-        const keyBoxWidth_css = 90;
-        const keyBoxHeight_css = 32;
-        const keyBoxRadius_css = 8;
-        // const keyTextOffsetX_css = 18; // No longer needed
-        // const arrowSize_css = 5; // No longer needed
-
-        keyBindButtons = []; // Clear old buttons before repopulating
-
-        for (let i = 1; i <= selectedPlayerCount; i++) {
-            // --- Calculate base Y position in CSS pixels ---
-            const playerY_css = controlsStartY_css + (i - 1) * lineHeight_css;
-            const playerControl = currentControls[i];
-            if (!playerControl) continue; // Skip if controls not found
-
-            // --- Current X in CSS pixels ---
-            let currentX_css = controlBoxStartX_css; // Start from the beginning of the control box for each player row
-
-            // Player Color Box
-            context.fillStyle = playerColors[i - 1] || '#fff'; // Get color
-            // --- Scale coords & dimensions ---
-            const colorBoxSize_css = 24;
-            context.fillRect(currentX_css * dpi, (playerY_css - colorBoxSize_css / 2) * dpi, colorBoxSize_css * dpi, colorBoxSize_css * dpi);
-            currentX_css += colorBoxSize_css + columnPadding_css; // Space after color box
-
-            // Player Name
-            context.fillStyle = '#ccc';
-            // --- Scale Font Size & Position ---
-            context.font = ` ${20 * dpi}px ${defaultFont}`;
-            context.textAlign = 'left';
-            context.textBaseline = 'middle';
-            const displayName = playerNames[i] || `Player ${i}`;
-            const nameMaxWidth_css = 180;
-            context.fillText(displayName, currentX_css * dpi, playerY_css * dpi, nameMaxWidth_css * dpi); // Scale max width too
-            currentX_css += nameMaxWidth_css + columnPadding_css * 1.5; // Increased space after name
-
-            // --- Define shared key box/emoji values ---
-            const keyBoxY_scaled = (playerY_css - keyBoxHeight_css / 2) * dpi;
-            const keyBoxWidth_scaled = keyBoxWidth_css * dpi;
-            const keyBoxHeight_scaled = keyBoxHeight_css * dpi;
-            const keyBoxRadius_scaled = keyBoxRadius_css * dpi;
-            const emojiFontSize_scaled = 20 * dpi; // Emoji font size in scaled pixels
-            const emojiWidth_css = 30; // Estimated width for emoji + padding
-
-            // --- Left Emoji ---
-            const leftEmojiX_scaled = currentX_css * dpi;
-            context.fillStyle = 'white';
-            context.font = `${emojiFontSize_scaled}px ${defaultFont}`;
-            context.textAlign = 'center'; // Center emoji horizontally
-            context.textBaseline = 'middle';
-            context.fillText('⬅️', leftEmojiX_scaled, playerY_css * dpi);
-            currentX_css += emojiWidth_css; // Increment X by emoji width + padding
-
-            // --- Left Key Area ---
-            // --- Calculate scaled values ---
-            // const leftKeyAreaX_css = currentX_css; // No longer needed as separate variable
-            // const leftKeyAreaY_css = playerY_css - keyBoxHeight_css / 2; // Use keyBoxY_scaled instead
-            const isWaitingLeft = waitingForKeyBinding?.playerId === i && waitingForKeyBinding?.direction === 'left';
-
-            const keyBoxX_scaled = currentX_css * dpi; // Use currentX_css directly for box position
-
-            // Draw Background Box
-            const btnGradientLeft = context.createLinearGradient(keyBoxX_scaled, keyBoxY_scaled, keyBoxX_scaled, keyBoxY_scaled + keyBoxHeight_scaled);
-            if (isWaitingLeft) {
-                btnGradientLeft.addColorStop(0, '#cc9900'); btnGradientLeft.addColorStop(1, '#aa7700');
-            } else {
-                btnGradientLeft.addColorStop(0, '#5a5a5a'); btnGradientLeft.addColorStop(1, '#444444');
-            }
-            context.fillStyle = btnGradientLeft;
-            drawRoundedRect(context, keyBoxX_scaled, keyBoxY_scaled, keyBoxWidth_scaled, keyBoxHeight_scaled, keyBoxRadius_scaled);
-            context.fill();
-
-             // Draw Border (Subtle indication of clickability)
-            context.strokeStyle = '#888';
-             // --- Scale Line Width & coords ---
-            context.lineWidth = 1 * dpi;
-            drawRoundedRect(context, keyBoxX_scaled + 0.5 * dpi, keyBoxY_scaled + 0.5 * dpi, keyBoxWidth_scaled - 1 * dpi, keyBoxHeight_scaled - 1 * dpi, keyBoxRadius_scaled - 0.5 * dpi);
-            context.stroke();
-
-
-            // Draw Key Text or "..." (Centered)
-            context.fillStyle = 'white';
-            // --- Scale Font Size & Position ---
-            context.font = `bold ${18 * dpi}px ${defaultFont}`;
-            context.textAlign = 'center';
-            context.textBaseline = 'middle';
-            const leftKeyText = isWaitingLeft ? '...' : playerControl.left.toUpperCase();
-            // --- Center text using box center ---
-            context.fillText(leftKeyText, keyBoxX_scaled + keyBoxWidth_scaled / 2, playerY_css * dpi);
-
-            // Draw Left Arrow Icon (if not waiting) - REMOVED
-            // if (!isWaitingLeft) { ... }
-
-             // --- Store SCALED button coordinates/dimensions ---
-            keyBindButtons.push({ x: keyBoxX_scaled, y: keyBoxY_scaled, width: keyBoxWidth_scaled, height: keyBoxHeight_scaled, playerId: i, direction: 'left' });
-            currentX_css += keyBoxWidth_css + columnPadding_css; // Space after left key box
-
-             // --- Right Key Area ---
-            // --- Calculate scaled values ---
-            // const rightKeyAreaX_css = currentX_css; // No longer needed
-            const isWaitingRight = waitingForKeyBinding?.playerId === i && waitingForKeyBinding?.direction === 'right';
-
-            const rightKeyBoxX_scaled = currentX_css * dpi;
-
-            // Draw Background Box
-            const btnGradientRight = context.createLinearGradient(rightKeyBoxX_scaled, keyBoxY_scaled, rightKeyBoxX_scaled, keyBoxY_scaled + keyBoxHeight_scaled);
-             if (isWaitingRight) {
-                btnGradientRight.addColorStop(0, '#cc9900'); btnGradientRight.addColorStop(1, '#aa7700');
-            } else {
-                btnGradientRight.addColorStop(0, '#5a5a5a'); btnGradientRight.addColorStop(1, '#444444');
-            }
-            context.fillStyle = btnGradientRight;
-            drawRoundedRect(context, rightKeyBoxX_scaled, keyBoxY_scaled, keyBoxWidth_scaled, keyBoxHeight_scaled, keyBoxRadius_scaled);
-            context.fill();
-
-             // Draw Border
-            context.strokeStyle = '#888';
-             // --- Scale Line Width & coords ---
-            context.lineWidth = 1 * dpi;
-            drawRoundedRect(context, rightKeyBoxX_scaled + 0.5 * dpi, keyBoxY_scaled + 0.5 * dpi, keyBoxWidth_scaled - 1 * dpi, keyBoxHeight_scaled - 1 * dpi, keyBoxRadius_scaled - 0.5 * dpi);
-            context.stroke();
-
-            // Draw Key Text or "..." (Centered)
-            context.fillStyle = 'white';
-             // --- Scale Font Size & Position ---
-            context.font = `bold ${18 * dpi}px ${defaultFont}`;
-            context.textAlign = 'center';
-            context.textBaseline = 'middle';
-            const rightKeyText = isWaitingRight ? '...' : playerControl.right.toUpperCase();
-             // --- Center text using box center ---
-            context.fillText(rightKeyText, rightKeyBoxX_scaled + keyBoxWidth_scaled / 2, playerY_css * dpi);
-
-             // Draw Right Arrow Icon (if not waiting) - REMOVED
-             // if (!isWaitingRight) { ... }
-
-             // --- Store SCALED button coordinates/dimensions ---
-            keyBindButtons.push({ x: rightKeyBoxX_scaled, y: keyBoxY_scaled, width: keyBoxWidth_scaled, height: keyBoxHeight_scaled, playerId: i, direction: 'right' });
-            currentX_css += keyBoxWidth_css + columnPadding_css; // Space after right key box
-
-            // --- Right Emoji ---
-            const rightEmojiX_scaled = currentX_css * dpi;
-            context.fillStyle = 'white';
-            context.font = `${emojiFontSize_scaled}px ${defaultFont}`;
-            context.textAlign = 'center';
-            context.textBaseline = 'middle';
-            context.fillText('➡️', rightEmojiX_scaled, playerY_css * dpi);
-            // currentX_css += emojiWidth_css; // No need to increment further for this row
-
-            // Reset context states if changed (optional, but good practice)
-            context.textAlign = 'left'; // Reset default alignment
-            context.textBaseline = 'alphabetic'; // Reset baseline
-            context.lineWidth = 1 * dpi; // Reset line width
-        }
-
-        currentY_css += (selectedPlayerCount * lineHeight_css) + sectionSpacing_css / 2; // Update Y pos (CSS pixels)
-
-        // --- 5. Prompt to start ---
-        context.textAlign = 'center'; // Center prompt text
-        context.textBaseline = 'middle';
-        // --- Position in CSS pixels --- 
-        const promptY_css = Math.max(currentY_css, displayHeight - 60); 
-
-        if (selectedGameMode && !waitingForKeyBinding) { // Only show if not binding a key
-            context.fillStyle = '#ccc'; // Brighter prompt
-            // --- Scale Font Size & Position --- 
-            context.font = ` ${22 * dpi}px ${defaultFont}`; 
-            context.fillText('Press Space to Start', scaledCenterX * dpi, promptY_css * dpi); 
-        } else if (waitingForKeyBinding) {
-            context.fillStyle = '#ffdd88'; // Brighter yellow prompt for waiting
-             // --- Scale Font Size & Position --- 
-            context.font = ` ${20 * dpi}px ${defaultFont}`; 
-            context.fillText(`Press a key for ${playerNames[waitingForKeyBinding.playerId] || `Player ${waitingForKeyBinding.playerId}`} ${waitingForKeyBinding.direction} turn... (Esc to cancel)`, scaledCenterX * dpi, promptY_css * dpi);
-        } else if (!selectedGameMode) {
-             context.fillStyle = '#aaa'; // Dimmed prompt if no mode selected
-             // --- Scale Font Size & Position --- 
-            context.font = ` ${20 * dpi}px ${defaultFont}`; 
-            context.fillText('Select a Game Mode above', scaledCenterX * dpi, promptY_css * dpi);
-        }
-
+        drawMenuScreen(context, currentControls, defaultFont);
     } else if (gameState === 'Paused') {
         // 1. Draw the underlying game screen as it was
         // drawRunningGameScreen already handles scaling internally
